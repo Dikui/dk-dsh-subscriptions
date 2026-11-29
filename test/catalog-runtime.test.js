@@ -125,7 +125,8 @@ test('registered subscription routes use the same remote catalogs and native OAu
     }
     assert.equal(calls().length, before + count, `${label}: startup metadata warmup did not settle`);
   }
-  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const wallTimeout = setTimeout;
+  const delay = ms => new Promise(resolve => wallTimeout(resolve, ms));
   // A hanging upstream must never be part of a display read: settle or fail here.
   async function within(promise, ms, label) {
     const blocked = Symbol('blocked');
@@ -401,6 +402,32 @@ test('registered subscription routes use the same remote catalogs and native OAu
       await assert.rejects(strict.adapter.resolveModel(route, 'k3.1-pro'), { code: 'MODEL_CATALOG_FAILED' });
       await assert.rejects(Array.fromAsync(strict.adapter.stream(optionsFor(vendors[1]))), { code: 'MODEL_CATALOG_FAILED' });
       assert.deepEqual(inferenceCalls(), [], 'a failed validation must never reach inference');
+    });
+    await t.test('a picker that reconnects during an outage is notified when the model catalog recovers without another read', async t => {
+      agent.clearCallHistory();
+      t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+      const { id, route } = vendors[1];
+      const catalogCalls = () => calls().filter(([, origin, path]) => origin === 'https://api.kimi.com' && path === '/coding/v1/models').length;
+      metadata(id, { status: 503 });
+      const picker = await mount({ ids: [id] });
+      t.after(() => picker.unload());
+      await eventually(() => picker.events.length, count => count === 1, 'the outage was not announced');
+      // DSH caches the result of this catalog read until an adapter update arrives.
+      await assert.rejects(picker.adapter.listModels(route), { code: 'MODEL_CATALOG_FAILED' });
+      assert.equal(catalogCalls(), 1);
+      metadata(id);
+      t.mock.timers.tick(59999);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(catalogCalls(), 1, 'recovery must respect the failure cache');
+      t.mock.timers.tick(1);
+      // Wait for the public event, not a new list/status/send that could itself cause a retry.
+      await eventually(() => picker.events.length, count => count > 1, 'the cached picker was not invalidated after the vendor recovered');
+      assert.equal(catalogCalls(), 2);
+      assert.deepEqual((await picker.adapter.listModels(route)).map(model => model.id), ['k3.1-pro', 'k3.1-pro-highspeed']);
+      assert.deepEqual(inferenceCalls(), []);
+      t.mock.timers.tick(60000);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(catalogCalls(), 2, 'a healthy catalog must not poll in the background');
     });
     await t.test('a rotated grant never shows the previous grant while its catalog loads', async t => {
       agent.clearCallHistory();

@@ -299,6 +299,25 @@ test('picker-only reads recover after a transient catalog error passes its cache
   assert.equal((await catalog.observe()).models[0].id, 'restored');
 });
 
+test('model catalog recovery stops after one failure and is cancelled when the catalog is cleared', async t => {
+  for (const clear of [false, true]) {
+    await t.test(clear ? 'cleared catalog' : 'persistent outage', async t => {
+      t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+      const f = fixture(async () => new Response(null, { status: 503 }));
+      t.after(() => f.models.clear());
+      await assert.rejects(f.models.ensure(), { code: 'MODEL_CATALOG_FAILED' });
+      if (clear) f.models.clear();
+      for (let minute = 0; minute < 3; minute++) {
+        t.mock.timers.tick(60000);
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      assert.equal(f.calls.length, clear ? 1 : 2);
+      assert.equal(f.models.status().state, clear ? 'unloaded' : 'error');
+      assert.deepEqual(f.models.getModels(), []);
+    });
+  }
+});
+
 test('quota keeps its loading refresh semantics while model displays are retained', async () => {
   let loads = 0;
   const gate = Promise.withResolvers(), started = Promise.withResolvers();

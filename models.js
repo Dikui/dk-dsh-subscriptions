@@ -1,5 +1,7 @@
 import { fail, SubscriptionError } from './core.js';
 
+const METADATA_TTL_MS = 60000;
+
 function waitFor(promise, signal) {
   if (!signal) return promise;
   signal.throwIfAborted();
@@ -25,14 +27,31 @@ function validatedModels(value) {
 // Sources provide an opaque account identity and normalized native model descriptors.
 // Identity is never public; one instance owns one vendor's cache and in-flight query.
 function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, loadValue, validate, empty, errorPrefix,
-  scope = 'account', retainValueOnRefresh = false, onChange = () => {} }) {
+  scope = 'account', retainValueOnRefresh = false, retryFailedCatalog = false, onChange = () => {} }) {
   const code = suffix => `${errorPrefix}_${suffix}`;
   // modelsIdentity records the grant the display was validated for. The display is only shown
   // again for that same grant; any other identity must read its own catalog first.
   let models = empty, modelsIdentity, owner, generation = 0, identityGeneration = 0, flight, checkedAt = 0;
   let identityController = new AbortController();
+  let recoveryTimer, recoveryUsed = false;
   let state = { source: 'account', scope, state: 'unloaded', error: null, updatedAt: null };
+  function cancelRecovery() {
+    clearTimeout(recoveryTimer);
+    recoveryTimer = undefined;
+  }
+  function scheduleRecovery() {
+    // The host can cache a catalog with a failed provider, so cache expiry alone
+    // may not produce another read. Try once per outage, never poll a healthy catalog.
+    recoveryTimer = setTimeout(() => {
+      recoveryTimer = undefined;
+      recoveryUsed = true;
+      void ensure().catch(() => {});
+    }, METADATA_TTL_MS);
+    recoveryTimer.unref?.();
+  }
   function reset(preserveIdentityReaders = false) {
+    cancelRecovery();
+    recoveryUsed = false;
     generation++;
     if (!preserveIdentityReaders) {
       identityGeneration++;
@@ -91,10 +110,11 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
       if (owner !== initial) { reset(true); owner = initial; }
     }
     if (flight) return waitFor(flight.promise, signal);
-    if (!force && checkedAt && Date.now() - checkedAt < 60000) {
+    if (!force && checkedAt && Date.now() - checkedAt < METADATA_TTL_MS) {
       if (state.error) fail(state.error);
       return;
     }
+    cancelRecovery();
     const current = { generation, controller: new AbortController(), resolving: true };
     flight = current;
     // A caller leaving must not cancel another caller's shared metadata query.
@@ -129,6 +149,7 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
       modelsIdentity = initial;
       checkedAt = Date.now();
       state = { source: 'account', scope, state: 'ready', error: null, updatedAt: checkedAt };
+      recoveryUsed = false;
       onChange();
     })().catch(error => {
       const errorCode = generation !== current.generation ? code('CHANGED')
@@ -138,6 +159,7 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
         modelsIdentity = undefined;
         checkedAt = Date.now();
         state = { source: 'account', scope, state: 'error', error: errorCode, updatedAt: null };
+        if (retryFailedCatalog && errorCode === code('FAILED') && !recoveryUsed) scheduleRecovery();
         onChange();
       }
       throw new SubscriptionError(errorCode); // Never expose bodies, headers, credentials or upstream messages.
@@ -187,7 +209,7 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
     else if (flight) hideReplacedDisplay(identity);
     const current = modelsIdentity !== undefined && modelsIdentity === identity;
     if (!flight) {
-      const stale = !checkedAt || Date.now() - checkedAt >= 60000;
+      const stale = !checkedAt || Date.now() - checkedAt >= METADATA_TTL_MS;
       if (state.state === 'unloaded' || stale) void ensure().catch(() => {});
     }
     return { ...snapshot(), models: current ? models : empty, current };
@@ -196,7 +218,7 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
 }
 
 export function createAccountModels({ loadModels, ...options }) {
-  const metadata = createAccountMetadata({ ...options, retainValueOnRefresh: true, loadValue: loadModels,
+  const metadata = createAccountMetadata({ ...options, retainValueOnRefresh: true, retryFailedCatalog: true, loadValue: loadModels,
     validate: validatedModels, empty: [], errorPrefix: 'MODEL_CATALOG' });
   return { ensure: metadata.ensure, observe: metadata.observe, clear: metadata.clear, status: metadata.status,
     getModels: metadata.getValue };
@@ -208,6 +230,6 @@ export function createAccountQuota({ loadModels, ...options }) {
   return { ensure: metadata.ensure, clear: metadata.clear, status() {
     const state = metadata.status(), value = metadata.getValue();
     return { ...state, state: state.state === 'ready' && value?.partial ? 'partial' : state.state,
-      stale: state.updatedAt !== null && Date.now() - state.updatedAt >= 60000, windows: value?.windows ?? [] };
+      stale: state.updatedAt !== null && Date.now() - state.updatedAt >= METADATA_TTL_MS, windows: value?.windows ?? [] };
   } };
 }
