@@ -1,6 +1,7 @@
 import { fail, SubscriptionError } from './core.js';
 
 const METADATA_TTL_MS = 60000;
+const NETWORK_RECOVERY_MS = 3000;
 
 function waitFor(promise, signal) {
   if (!signal) return promise;
@@ -34,19 +35,25 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
   let models = empty, modelsIdentity, owner, generation = 0, identityGeneration = 0, flight, checkedAt = 0;
   let identityController = new AbortController();
   let recoveryTimer, recoveryUsed = false;
+  // A fully spent HTTP deadline leaves no time to check the grant again. Keep the
+  // descriptors private until a local identity read *started after* that deadline.
+  let needsDisplayCheck = false;
+  function confirmDisplay(identity, readingState) {
+    if (needsDisplayCheck && state === readingState && identity === modelsIdentity) needsDisplayCheck = false;
+  }
   let state = { source: 'account', scope, state: 'unloaded', error: null, updatedAt: null };
   function cancelRecovery() {
     clearTimeout(recoveryTimer);
     recoveryTimer = undefined;
   }
-  function scheduleRecovery() {
+  function scheduleRecovery(delay) {
     // The host can cache a catalog with a failed provider, so cache expiry alone
     // may not produce another read. Try once per outage, never poll a healthy catalog.
     recoveryTimer = setTimeout(() => {
       recoveryTimer = undefined;
       recoveryUsed = true;
-      void ensure().catch(() => {});
-    }, METADATA_TTL_MS);
+      void ensure({ retryNetwork: true }).catch(() => {});
+    }, delay);
     recoveryTimer.unref?.();
   }
   function reset(preserveIdentityReaders = false) {
@@ -65,6 +72,7 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
     const changed = models !== empty;
     models = empty;
     modelsIdentity = undefined;
+    needsDisplayCheck = false;
     state = { source: 'account', scope, state: 'unloaded', error: null, updatedAt: null };
     if (changed) onChange();
   }
@@ -74,15 +82,16 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
     if (!retainValueOnRefresh || modelsIdentity === undefined || modelsIdentity === identity) return;
     models = empty;
     modelsIdentity = undefined;
+    needsDisplayCheck = false;
     state = { source: 'account', scope, state: 'loading', error: null, updatedAt: null };
     onChange();
   }
   function clear() { reset(); }
-  async function ensure({ force = false, signal } = {}) {
+  async function ensure({ force = false, retryNetwork = false, signal } = {}) {
     signal?.throwIfAborted();
     // Valid same-grant readers may coalesce across rotation; obsolete failed reads
     // must still be fenced by the catalog generation before they can clear anything.
-    const readingGeneration = identityGeneration, readingCatalogGeneration = generation;
+    const readingGeneration = identityGeneration, readingCatalogGeneration = generation, readingState = state;
     const identitySignal = AbortSignal.any([identityController.signal, AbortSignal.timeout(10000)]);
     let initial;
     try { initial = await waitFor(waitFor(Promise.resolve().then(() => readIdentity(identitySignal)), identitySignal), signal); }
@@ -100,7 +109,13 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
     // A grant can be persisted just before the official resolver returns it. Its
     // own readers must share that resolution rather than abort it as an account switch.
     // The resolver and the final identity check still fence unrelated replacements.
-    if (flight?.resolving) return waitFor(flight.promise, signal);
+    if (flight?.resolving) {
+      // Like observe(), a sender that sees the persisted grant must hide the old
+      // SDK display immediately, without cancelling the resolver adopting it.
+      const resolving = flight;
+      if (readingCatalogGeneration === generation) hideReplacedDisplay(initial);
+      return waitFor(resolving.promise, signal);
+    }
     if (owner === undefined) owner = initial;
     else if (owner !== initial) {
       // Recheck a slow reader after another caller already moved to a new grant.
@@ -109,8 +124,10 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
       if (readingGeneration !== identityGeneration || latest !== initial) fail(code('CHANGED'));
       if (owner !== initial) { reset(true); owner = initial; }
     }
+    confirmDisplay(initial, readingState);
     if (flight) return waitFor(flight.promise, signal);
-    if (!force && checkedAt && Date.now() - checkedAt < METADATA_TTL_MS) {
+    const revalidate = retryNetwork && retryFailedCatalog && state.error === code('NETWORK');
+    if (!force && !revalidate && checkedAt && Date.now() - checkedAt < METADATA_TTL_MS) {
       if (state.error) fail(state.error);
       return;
     }
@@ -124,13 +141,13 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
     // its original refresh semantics, so a refresh there exposes a loading state and no value.
     if (retainValueOnRefresh) {
       // A cold read has nothing to keep and shows its loading state instead.
-      state = { source: 'account', scope, state: state.state === 'unloaded' ? 'loading' : state.state,
-        error: state.state === 'error' ? state.error : null, updatedAt: state.updatedAt };
+      if (state.state === 'unloaded') state = { ...state, state: 'loading' };
     } else {
       models = empty;
       modelsIdentity = undefined;
       state = { source: 'account', scope, state: 'loading', error: null, updatedAt: null };
     }
+    let networkFailure = false, spentDeadline = false;
     current.promise = (async () => {
       const resolved = await waitFor(resolveIdentity(requestSignal), requestSignal);
       if (generation !== current.generation) fail(code('CHANGED'));
@@ -141,12 +158,32 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
       owner = resolved;
       current.resolving = false;
       hideReplacedDisplay(resolved);
-      const next = validate(await waitFor(loadValue({ identity: initial, signal: requestSignal }), requestSignal));
+      let value, fetching = false;
+      try {
+        value = await waitFor(loadValue({ identity: initial, signal: requestSignal,
+          onNetworkStart: () => { fetching = true; }, onNetworkEnd: () => { fetching = false; } }), requestSignal);
+      } catch (error) {
+        // The shared deadline may win the race with fetch's own rejection. Never classify
+        // time waiting on credentials or OAuth as a catalog transport timeout.
+        if (retryFailedCatalog && fetching && requestSignal.aborted && error === requestSignal.reason && error.name === 'TimeoutError') {
+          networkFailure = spentDeadline = true;
+          fail(code('NETWORK'));
+        }
+        if (retryFailedCatalog && error instanceof SubscriptionError && error.code === code('NETWORK')) {
+          // As on success, fence the catalog GET against logout or rotation while it was in flight.
+          const latest = await waitFor(readIdentity(requestSignal), requestSignal);
+          if (latest !== initial) fail(code('CHANGED'));
+          networkFailure = true;
+        }
+        throw error;
+      }
+      const next = validate(value);
       const latest = await waitFor(readIdentity(requestSignal), requestSignal);
       if (generation !== current.generation || latest !== initial) fail(code('CHANGED'));
       requestSignal.throwIfAborted();
       models = next;
       modelsIdentity = initial;
+      needsDisplayCheck = false;
       checkedAt = Date.now();
       state = { source: 'account', scope, state: 'ready', error: null, updatedAt: checkedAt };
       recoveryUsed = false;
@@ -155,11 +192,16 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
       const errorCode = generation !== current.generation ? code('CHANGED')
         : error instanceof SubscriptionError ? error.code : code('FAILED');
       if (generation === current.generation) {
-        models = empty;
-        modelsIdentity = undefined;
+        const keepDisplay = networkFailure && modelsIdentity === initial;
+        if (!keepDisplay) { models = empty; modelsIdentity = undefined; }
+        needsDisplayCheck = keepDisplay && spentDeadline;
         checkedAt = Date.now();
-        state = { source: 'account', scope, state: 'error', error: errorCode, updatedAt: null };
-        if (retryFailedCatalog && errorCode === code('FAILED') && !recoveryUsed) scheduleRecovery();
+        state = { source: 'account', scope, state: keepDisplay ? 'stale' : 'error', error: errorCode,
+          updatedAt: keepDisplay ? state.updatedAt : null };
+        if (retryFailedCatalog && !recoveryUsed) {
+          if (networkFailure) scheduleRecovery(NETWORK_RECOVERY_MS);
+          else if (errorCode === code('FAILED')) scheduleRecovery(METADATA_TTL_MS);
+        }
         onChange();
       }
       throw new SubscriptionError(errorCode); // Never expose bodies, headers, credentials or upstream messages.
@@ -172,7 +214,7 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
   // waits for that refresh and never authorizes anything (ensure/prepareCall/stream do).
   async function observe({ signal } = {}) {
     signal?.throwIfAborted();
-    const readingGeneration = identityGeneration, readingCatalogGeneration = generation, priorDisplay = modelsIdentity;
+    const readingGeneration = identityGeneration, readingCatalogGeneration = generation, priorDisplay = modelsIdentity, readingState = state;
     const identitySignal = AbortSignal.any([identityController.signal, AbortSignal.timeout(10000)]);
     let identity, failure;
     try { identity = await waitFor(waitFor(Promise.resolve().then(() => readIdentity(identitySignal)), identitySignal), signal); }
@@ -207,14 +249,15 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
     // list until the flight installs the rotated grant's own collection.
     if (!flight && owner !== undefined && owner !== identity) reset(true);
     else if (flight) hideReplacedDisplay(identity);
-    const current = modelsIdentity !== undefined && modelsIdentity === identity;
+    confirmDisplay(identity, readingState);
+    const current = !needsDisplayCheck && modelsIdentity !== undefined && modelsIdentity === identity;
     if (!flight) {
       const stale = !checkedAt || Date.now() - checkedAt >= METADATA_TTL_MS;
       if (state.state === 'unloaded' || stale) void ensure().catch(() => {});
     }
     return { ...snapshot(), models: current ? models : empty, current };
   }
-  return { ensure, observe, clear, getValue: () => models, status: () => ({ ...state }) };
+  return { ensure, observe, clear, getValue: () => needsDisplayCheck ? empty : models, status: () => ({ ...state }) };
 }
 
 export function createAccountModels({ loadModels, ...options }) {

@@ -229,7 +229,9 @@ export function createSubscriptions({ authorization, credentials, llm, catalog, 
         try { await ensureModels(p.id, { signal }); } catch (cause) { error = safeError(cause).error; }
       }
       modelCatalog = models?.status() ?? { source: 'account', state: 'unloaded', error: null, updatedAt: null };
-      if (error) modelCatalog = { ...modelCatalog, source: 'account', state: 'error', error, updatedAt: null };
+      if (error && !(modelCatalog.state === 'stale' && error === modelCatalog.error)) {
+        modelCatalog = { ...modelCatalog, source: 'account', state: 'error', error, updatedAt: null };
+      }
     }
     let quota;
     if (includeQuota) await quotaStatus(p.id, signal);
@@ -241,10 +243,25 @@ export function createSubscriptions({ authorization, credentials, llm, catalog, 
       if (quotaCache && (!oauthRecord(record) || disposed || attempts.get(p.id)?.state === 'running' || loggingOut.has(p.id))) quotaCache.clear();
       quota = quotaCache?.status() ?? unsupportedQuota();
     }
-    const showModels = modelCatalog.source === 'account' && oauthRecord(record) && modelCatalog.state === 'ready' && attempts.get(p.id)?.state !== 'running';
+    const canDisplay = () => oauthRecord(record) && !disposed && !loggingOut.has(p.id) && attempts.get(p.id)?.state !== 'running';
+    let display = [];
+    if (canDisplay() && ['ready', 'stale'].includes(modelCatalog.state)) {
+      const cache = accountModels.get(p.id);
+      // Recheck the grant after quota/credential reads; never export descriptors from
+      // another account. observe() validates identity locally without waiting on the network.
+      if (cache.observe) {
+        const view = await cache.observe({ signal });
+        const { source, scope, state, error, updatedAt } = view;
+        modelCatalog = { source, scope, state, error, updatedAt };
+        if (view.current && canDisplay()) display = view.models;
+      } else if (modelCatalog.state === 'ready') display = catalog.find(item => item.id === p.id).getModels();
+    }
+    if (!canDisplay() && ['ready', 'stale'].includes(modelCatalog.state)) {
+      modelCatalog = { ...modelCatalog, state: 'unloaded', error: null, updatedAt: null };
+    }
     return { ...p, available: !!flow?.methods.some(method => method.id === 'oauth'),
       configured: !!oauthRecord(record), credentialKind: record?.kind ?? null,
-      models: showModels ? catalog.find(item => item.id === p.id).getModels().map(({ id, name }) => ({ id, name })) : [],
+      models: display.map(({ id, name }) => ({ id, name })),
       modelCatalog, ...(includeQuota ? { quota } : {}), attempt: publicAttempt(attempts.get(p.id)) };
   }
   async function status(signal) {
@@ -345,7 +362,7 @@ export function createSubscriptions({ authorization, credentials, llm, catalog, 
     try {
       const requestSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(60000), ...(signal ? [signal] : [])]);
       if (!oauthRecord(await credentials.readRecord(keyFor(id)))) fail('MISSING_CREDENTIAL');
-      await ensureModels(id, { signal: requestSignal });
+      await ensureModels(id, { retryNetwork: true, signal: requestSignal });
       requestSignal.throwIfAborted();
       const models = catalog.find(item => item.id === id).getModels();
       if (!models.some(item => item.id === model)) fail('UNKNOWN_MODEL');

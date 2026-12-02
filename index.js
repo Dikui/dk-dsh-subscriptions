@@ -92,7 +92,7 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
   async function ensureAccountModels(provider, signal) {
     const models = modelsForRoute(provider);
     if (!models) fail('MODEL_CATALOG_UNAVAILABLE');
-    await models.ensure({ signal: signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal });
+    await models.ensure({ retryNetwork: true, signal: signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal });
   }
   class SubscriptionAdapter extends PiAiAdapter {
     modelInfo(snapshot, provider, model) {
@@ -122,7 +122,7 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
           streamSimple: (model, context, nativeOptions) => profile.streamSimple(model, context, withSpeedPayload(nativeOptions, tier, async () => {
             // pi-ai may have waited on attachments or rotated OAuth after entry.
             // Before adding a billable field, fence the actual bearer and canonical tier.
-            await models.ensure({ signal: nativeOptions.signal });
+            await models.ensure({ retryNetwork: true, signal: nativeOptions.signal });
             const grant = await bindings.auth.credentials.read(options.provider, { signal: nativeOptions.signal });
             const bearer = nativeOptions.apiKey ?? new Headers(nativeOptions.headers).get('authorization')?.replace(/^Bearer\s+/i, '');
             if (!grant || grant.access !== bearer || speedAccountOf(grant) !== live.speedAccount) fail('SPEED_MODEL_CHANGED');

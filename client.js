@@ -37,6 +37,8 @@ window.__ModuleLoader__.load({
         quotaRateLimit: 'Quota metadata was rate limited. Wait before refreshing; no inference request was sent.',
         quotaChanged: 'The credential changed during quota discovery. Refresh quota.',
         refreshModels: 'Refresh model catalog · no inference request', refreshingModels: 'Refreshing model catalog…',
+        catalogNetwork: 'Could not reach the model catalog. Check the connection or refresh the list.',
+        catalogStale: 'Showing the last verified list for this account. The catalog will be checked again before sending.',
         catalogError: 'Could not fetch the remote model catalog. Check the backend network, then refresh. No static model names were substituted.',
         catalogDenied: 'The model catalog endpoint rejected this credential or connection (HTTP 401/403). Check authorization and the backend network, then refresh.',
         catalogInvalid: 'The model catalog endpoint returned an unsupported response. No static model names were substituted.',
@@ -102,6 +104,8 @@ window.__ModuleLoader__.load({
         quotaRateLimit: '额度查询被限流，请稍后刷新；未发送推理请求。',
         quotaChanged: '查询额度期间凭证发生变化，请刷新额度。' ,
         refreshModels: '刷新模型目录 · 不发送推理请求', refreshingModels: '正在刷新模型目录…',
+        catalogNetwork: '未能连接模型目录。请检查网络，或刷新目录重试。',
+        catalogStale: '当前显示此账号上次验证的模型列表。发送消息前会重新检查目录。',
         catalogError: '未能获取远端模型目录。请检查后台网络后刷新；没有使用静态模型名称代替。',
         catalogDenied: '模型目录接口拒绝了此凭证或连接（HTTP 401/403）。请检查授权和后台网络后刷新。',
         catalogInvalid: '模型目录接口返回了无法支持的数据，没有使用静态模型名称代替。',
@@ -143,7 +147,7 @@ window.__ModuleLoader__.load({
       NO_FLOW: 'unavailableError', UNKNOWN_METHOD: 'unavailableError', NOT_COMMITTED: 'saveError',
       OAUTH_REGION_UNSUPPORTED: 'regionError', OAUTH_EXCHANGE_FAILED: 'exchangeError',
       OAUTH_CALLBACK_MISMATCH: 'callbackError', OAUTH_ACCOUNT_INVALID: 'accountError', NETWORK_FAILED: 'networkError',
-      MODEL_CATALOG_FAILED: 'catalogError', MODEL_CATALOG_DENIED: 'catalogDenied', MODEL_CATALOG_INVALID: 'catalogInvalid',
+      MODEL_CATALOG_FAILED: 'catalogError', MODEL_CATALOG_NETWORK: 'catalogNetwork', MODEL_CATALOG_DENIED: 'catalogDenied', MODEL_CATALOG_INVALID: 'catalogInvalid',
       MODEL_CATALOG_RATE_LIMIT: 'catalogRateLimit', MODEL_CATALOG_CHANGED: 'catalogChanged', MODEL_CATALOG_UNAVAILABLE: 'catalogUnavailable',
       QUOTA_FAILED: 'quotaError', QUOTA_DENIED: 'quotaDenied', QUOTA_INVALID: 'quotaInvalid',
       QUOTA_RATE_LIMIT: 'quotaRateLimit', QUOTA_CHANGED: 'quotaChanged', QUOTA_UNSUPPORTED: 'quotaUnsupported',
@@ -192,11 +196,13 @@ window.__ModuleLoader__.load({
           && [null, 'grant', 'api-key'].includes(p.credentialKind) && Array.isArray(p.models)
           && p.models.every(m => m && typeof m.id === 'string' && typeof m.name === 'string')
           && p.modelCatalog && ['account', 'none'].includes(p.modelCatalog.source)
-          && ['unloaded', 'loading', 'ready', 'error', 'unavailable'].includes(p.modelCatalog.state)
+          && ['unloaded', 'loading', 'ready', 'stale', 'error', 'unavailable'].includes(p.modelCatalog.state)
+          && (p.modelCatalog.state !== 'stale' || (p.modelCatalog.source === 'account' && p.configured && p.credentialKind === 'grant'
+            && p.modelCatalog.error === 'MODEL_CATALOG_NETWORK' && p.modelCatalog.updatedAt !== null))
           && (p.modelCatalog.scope === undefined || ['account', 'vendor'].includes(p.modelCatalog.scope))
           && (p.modelCatalog.error === null || typeof p.modelCatalog.error === 'string')
           && (p.modelCatalog.updatedAt === null || (Number.isFinite(p.modelCatalog.updatedAt) && p.modelCatalog.updatedAt >= 0))
-          && ((p.modelCatalog.source === 'account' && p.configured && p.modelCatalog.state === 'ready') || !p.models.length)
+          && ((p.modelCatalog.source === 'account' && p.configured && ['ready', 'stale'].includes(p.modelCatalog.state)) || !p.models.length)
           && (p.attempt === null || validAttempt(p.attempt)));
     }
     async function request(body, signal, keepalive = false, url = '/api/subscriptions-lite') {
@@ -796,6 +802,7 @@ window.__ModuleLoader__.load({
                     onClick: () => run(provider.id, 'models') }, t(busy[provider.id] === 'models' ? 'refreshingModels' : 'refreshModels')),
                   provider.modelCatalog.error && provider.modelCatalog.error !== result?.error
                     && h('p', { className: 'sl-error', role: 'alert' }, errorText(provider.modelCatalog.error)),
+                  provider.modelCatalog.state === 'stale' && h('p', { className: 'sl-muted', role: 'status' }, t('catalogStale')),
                   provider.modelCatalog.scope === 'vendor' && h('p', { className: 'sl-muted' }, t('catalogVendor')),
                   h('div', { className: 'sl-model' }, h('label', null, t('accountModels'),
                     h('select', { value: model, disabled: disabled || isRunning || !provider.models.length, onChange: event => setModels(previous => ({ ...previous, [provider.id]: event.target.value })) },

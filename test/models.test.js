@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createAccountModels, createAccountQuota } from '../models.js';
+import { SubscriptionError } from '../core.js';
 import { accountModelSources } from '../model-sources.js';
 
 const codexCatalog = options => createAccountModels(accountModelSources.get('openai-codex')(options));
@@ -316,6 +317,207 @@ test('model catalog recovery stops after one failure and is cancelled when the c
       assert.deepEqual(f.models.getModels(), []);
     });
   }
+});
+
+// small/regression — only a transport failure may retain a display, never authorization.
+// A synthetic account source and clock stand in for OAuth storage and the catalog endpoint.
+test('a catalog network failure retains only a previously validated display for the same grant', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  for (const warm of [true, false]) {
+    let offline = !warm, loads = 0;
+    const list = [{ id: 'verified', name: 'Verified' }];
+    const catalog = createAccountModels({ readIdentity: async () => 'account-a', loadModels: async () => {
+      loads++;
+      if (offline) throw new SubscriptionError('MODEL_CATALOG_NETWORK');
+      return list;
+    } });
+    t.after(() => catalog.clear());
+    const updatedAt = warm ? Date.now() : null;
+    if (warm) await catalog.ensure();
+    t.mock.timers.tick(500);
+    offline = true;
+    await assert.rejects(catalog.ensure({ force: true }), { code: 'MODEL_CATALOG_NETWORK' });
+    const expected = { source: 'account', scope: 'account', state: warm ? 'stale' : 'error', error: 'MODEL_CATALOG_NETWORK', updatedAt };
+    assert.deepEqual(catalog.status(), expected);
+    assert.deepEqual(catalog.getModels(), warm ? list : []);
+    assert.deepEqual(await catalog.observe(), { ...expected, models: warm ? list : [], current: warm });
+    await assert.rejects(catalog.ensure(), { code: 'MODEL_CATALOG_NETWORK' });
+    assert.equal(loads, warm ? 2 : 1, 'passive status and display reads must not retry on every read');
+  }
+});
+
+// small/regression — a failed GET may finish after the stored grant was removed or replaced.
+test('a late network failure cannot retain descriptors after a credential change', async t => {
+  for (const replacement of [undefined, 'account-b']) {
+    let identity = 'account-a', offline = false;
+    const started = Promise.withResolvers(), response = Promise.withResolvers();
+    const catalog = createAccountModels({ readIdentity: async () => identity, loadModels: async () => {
+      if (offline) { started.resolve(); return response.promise; }
+      return [{ id: 'private-a', name: 'A only' }];
+    } });
+    t.after(() => catalog.clear());
+    await catalog.ensure();
+    offline = true;
+    const refreshing = catalog.ensure({ force: true });
+    await started.promise;
+    identity = replacement;
+    response.reject(new SubscriptionError('MODEL_CATALOG_NETWORK'));
+    await assert.rejects(refreshing, { code: 'MODEL_CATALOG_CHANGED' });
+    assert.deepEqual(catalog.getModels(), []);
+    assert.equal(catalog.status().updatedAt, null);
+    assert.deepEqual((await catalog.observe()).models, []);
+  }
+});
+
+// small/regression — senders revalidate an offline catalog without launching parallel requests.
+test('senders share immediate revalidation of a cached network error', async t => {
+  let loads = 0;
+  const gate = Promise.withResolvers();
+  const catalog = createAccountModels({ readIdentity: async () => 'account', loadModels: async () => {
+    switch (++loads) {
+      case 1: return [{ id: 'before', name: 'Before' }];
+      case 2: throw new SubscriptionError('MODEL_CATALOG_NETWORK');
+      case 3: return gate.promise;
+      default: throw new SubscriptionError('MODEL_CATALOG_DENIED');
+    }
+  } });
+  t.after(() => catalog.clear());
+  await catalog.ensure();
+  await assert.rejects(catalog.ensure({ force: true }), { code: 'MODEL_CATALOG_NETWORK' });
+  const controller = new AbortController();
+  const leaving = catalog.ensure({ retryNetwork: true, signal: controller.signal }).catch(error => error);
+  const staying = catalog.ensure({ retryNetwork: true }).catch(error => error);
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    assert.equal(loads, 3, 'both senders must join a fresh catalog query');
+    const updating = await catalog.observe();
+    assert.deepEqual([updating.state, updating.error, updating.models[0].id], ['stale', 'MODEL_CATALOG_NETWORK', 'before']);
+    controller.abort();
+    assert.equal((await leaving).name, 'AbortError');
+  } finally { gate.resolve([{ id: 'after', name: 'After' }]); }
+  assert.equal(await staying, undefined);
+  await catalog.ensure({ retryNetwork: true });
+  assert.deepEqual(catalog.getModels().map(model => model.id), ['after']);
+  assert.equal(loads, 3, 'fresh successes are still cached for sends');
+  await assert.rejects(catalog.ensure({ force: true }), { code: 'MODEL_CATALOG_DENIED' });
+  await assert.rejects(catalog.ensure({ retryNetwork: true }), { code: 'MODEL_CATALOG_DENIED' });
+  assert.equal(loads, 4, 'a cached authorization denial is not a transient network error');
+  assert.deepEqual(catalog.getModels(), []);
+});
+
+// small/regression — an authorized send can observe a persisted rotation before its resolver settles.
+test('a sender reading a replacement grant hides a stale display during OAuth rotation', async t => {
+  let identity = 'account-a', rotate = false, offline = false;
+  const persisted = Promise.withResolvers(), gate = Promise.withResolvers();
+  const catalog = createAccountModels({ readIdentity: async () => identity, resolveIdentity: async () => {
+    if (rotate) { identity = 'account-b'; persisted.resolve(); await gate.promise; }
+    return identity;
+  }, loadModels: async ({ identity }) => {
+    if (offline) throw new SubscriptionError('MODEL_CATALOG_NETWORK');
+    return [{ id: identity, name: identity }];
+  } });
+  t.after(() => catalog.clear());
+  await catalog.ensure();
+  offline = true;
+  await assert.rejects(catalog.ensure({ force: true }), { code: 'MODEL_CATALOG_NETWORK' });
+  rotate = true; offline = false;
+  const rotating = catalog.ensure({ retryNetwork: true });
+  await persisted.promise;
+  const sender = catalog.ensure({ retryNetwork: true });
+  await new Promise(resolve => setImmediate(resolve));
+  try { assert.deepEqual(catalog.getModels(), [], 'once the new grant was read its SDK lookup must not see the old grant'); }
+  finally { gate.resolve(); await Promise.all([rotating, sender]); }
+  assert.deepEqual(catalog.getModels().map(model => model.id), ['account-b']);
+});
+
+// small/regression — recover even if the host caches the failed provider and stops reading.
+test('network recovery bypasses the error cache once and is cancelled by clear', async t => {
+  for (const outcome of ['recover', 'offline', 'clear']) await t.test(outcome, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+    let loads = 0;
+    const catalog = createAccountModels({ readIdentity: async () => 'account', loadModels: async () => {
+      if (++loads === 1 || outcome !== 'recover') throw new SubscriptionError('MODEL_CATALOG_NETWORK');
+      return [{ id: 'restored', name: 'Restored' }];
+    } });
+    t.after(() => catalog.clear());
+    await assert.rejects(catalog.ensure(), { code: 'MODEL_CATALOG_NETWORK' });
+    t.mock.timers.tick(2999);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(loads, 1);
+    if (outcome === 'clear') catalog.clear();
+    t.mock.timers.tick(1);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(loads, outcome === 'clear' ? 1 : 2);
+    assert.equal(catalog.status().state, { recover: 'ready', offline: 'error', clear: 'unloaded' }[outcome]);
+    t.mock.timers.tick(180000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(loads, outcome === 'clear' ? 1 : 2, 'no recurrent background network polling');
+  });
+});
+
+// small/regression — simulate expiry of the shared metadata budget, never wait ten real seconds.
+test('only a deadline spent fetching the model catalog is a network timeout', async t => {
+  for (const phase of ['http', 'credential', 'retry credential']) await t.test(phase, async t => {
+    const deadline = new AbortController(), blocked = Promise.withResolvers();
+    const list = [{ id: 'verified', name: 'Verified' }];
+    let stall = false;
+    const catalog = createAccountModels({ readIdentity: async () => 'account', loadModels: async ({ onNetworkStart, onNetworkEnd }) => {
+      if (!stall) return list;
+      if (phase !== 'credential') onNetworkStart();
+      if (phase === 'retry credential') onNetworkEnd?.(); // Rechecking the grant before a second GET.
+      blocked.resolve();
+      return new Promise(() => {});
+    } });
+    t.after(() => catalog.clear());
+    await catalog.ensure();
+    const updatedAt = catalog.status().updatedAt;
+    t.mock.method(AbortSignal, 'timeout', ms => { assert.equal(ms, 10000); return deadline.signal; });
+    stall = true;
+    const refreshing = catalog.ensure({ force: true });
+    await blocked.promise;
+    deadline.abort(new DOMException('expired', 'TimeoutError'));
+    const http = phase === 'http';
+    await assert.rejects(refreshing, { code: http ? 'MODEL_CATALOG_NETWORK' : 'MODEL_CATALOG_FAILED' });
+    t.mock.restoreAll();
+    assert.deepEqual(catalog.getModels(), [], 'unverified SDK reads cannot see a grant across a full deadline');
+    const view = await catalog.observe();
+    assert.equal(view.state, http ? 'stale' : 'error');
+    assert.equal(view.updatedAt, http ? updatedAt : null);
+    assert.deepEqual(view.models, http ? list : []);
+    assert.deepEqual(catalog.getModels(), view.models, 'a current-grant display read can republish the verified list');
+  });
+});
+
+// small/regression — display identity reads that predate a timeout are not a new verification.
+test('an obsolete reader cannot republish a previous grant after a full network deadline', async t => {
+  let identity = 'account-a', stall = false, delayRead = false;
+  const pending = Promise.withResolvers(), blocked = Promise.withResolvers(), reading = Promise.withResolvers();
+  const catalog = createAccountModels({ readIdentity: async () => {
+    if (delayRead) { delayRead = false; reading.resolve(); return pending.promise; }
+    return identity;
+  }, loadModels: async ({ onNetworkStart }) => {
+    if (!stall) return [{ id: 'only-a', name: 'Only A' }];
+    onNetworkStart(); blocked.resolve(); return new Promise(() => {});
+  } });
+  t.after(() => catalog.clear());
+  await catalog.ensure();
+  const deadline = new AbortController();
+  t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+  stall = true;
+  const refreshing = catalog.ensure({ force: true });
+  await blocked.promise;
+  t.mock.restoreAll(); // The independent display reader gets its own live budget.
+  delayRead = true;
+  const old = catalog.observe();
+  await reading.promise;
+  identity = undefined;
+  deadline.abort(new DOMException('expired', 'TimeoutError'));
+  await assert.rejects(refreshing, { code: 'MODEL_CATALOG_NETWORK' });
+  pending.resolve('account-a'); // Late snapshot captured before logout and timeout.
+  assert.deepEqual((await old).models, []);
+  assert.deepEqual(catalog.getModels(), []);
+  assert.equal((await catalog.observe()).missing, true);
+  assert.equal(catalog.status().state, 'unloaded');
 });
 
 test('quota keeps its loading refresh semantics while model displays are retained', async () => {

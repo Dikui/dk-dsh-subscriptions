@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fail } from './core.js';
 import { codexSpeed } from './speed.js';
 
@@ -120,11 +121,19 @@ function fingerprint(credential) {
     credential.accountId, credential.subject, credential.refresh, credential.access])).digest('hex');
 }
 
+// A model response with a known error is already conclusive. Discard its body,
+// but do not wait for (or reclassify) broken or indefinitely stalled cleanup.
+async function discard(body, errorPrefix) {
+  const cancelled = body?.cancel();
+  if (errorPrefix === 'MODEL_CATALOG') cancelled?.catch(() => {});
+  else await cancelled;
+}
+
 // Bound both declared and streamed bytes before parsing untrusted metadata.
 export async function catalogJson(response, errorPrefix = 'MODEL_CATALOG') {
   const limit = 1024 * 1024;
   const length = Number(response.headers.get('content-length'));
-  if (Number.isFinite(length) && length > limit) { await response.body?.cancel(); fail(`${errorPrefix}_INVALID`); }
+  if (Number.isFinite(length) && length > limit) { await discard(response.body, errorPrefix); fail(`${errorPrefix}_INVALID`); }
   if (!response.body) fail(`${errorPrefix}_INVALID`);
   const reader = response.body.getReader(), chunks = [];
   let size = 0;
@@ -133,11 +142,50 @@ export async function catalogJson(response, errorPrefix = 'MODEL_CATALOG') {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > limit) { await reader.cancel(); fail(`${errorPrefix}_INVALID`); }
+      if (size > limit) { await discard(reader, errorPrefix); fail(`${errorPrefix}_INVALID`); }
       chunks.push(value);
     }
     try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { fail(`${errorPrefix}_INVALID`); }
   } finally { reader.releaseLock(); }
+}
+
+// Only classified connection failures can replay an authenticated GET. Do not match
+// upstream message text (not even "fetch failed"), TLS certificate errors or HTTP status.
+const transientCodes = new Set(['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'EAI_AGAIN',
+  'ENETUNREACH', 'EHOSTUNREACH', 'ERR_TLS_HANDSHAKE_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
+function temporaryConnection(error, depth = 0) {
+  if (!error || depth > 8 || error.name === 'AbortError') return false;
+  if (error.code != null && !transientCodes.has(error.code)) return false;
+  // Multiple IP addresses can produce an AggregateError. An unknown or permanent
+  // failure on any path is not evidence that this was just a temporary disconnect.
+  if (error instanceof AggregateError) return error.errors.length > 0 && error.errors.every(e => temporaryConnection(e, depth + 1));
+  return error.cause ? temporaryConnection(error.cause, depth + 1) : transientCodes.has(error.code);
+}
+
+// One retry per catalog load, including xAI's two GETs. The second attempt may
+// use all remaining time; neither a retry nor a new URL restarts the shared clock.
+function modelTransport(signal = AbortSignal.timeout(10000), beforeRetry) {
+  let retried = false;
+  return async request => {
+    for (;;) {
+      signal.throwIfAborted();
+      const timeout = !retried && AbortSignal.timeout(4000);
+      const attempt = timeout ? AbortSignal.any([signal, timeout]) : signal;
+      try {
+        return await request(attempt);
+      } catch (error) {
+        signal.throwIfAborted();
+        const expired = timeout && timeout.aborted && (error === timeout.reason || error?.name === 'AbortError');
+        if (!expired && !temporaryConnection(error)) throw error;
+        if (retried) fail('MODEL_CATALOG_NETWORK');
+        retried = true;
+        try { await delay(150, undefined, { signal }); } catch (cancel) { signal.throwIfAborted(); throw cancel; }
+        signal.throwIfAborted();
+        await beforeRetry(signal);
+      }
+    }
+  };
 }
 
 // One auth/HTTP boundary for all vendors. Raw identity reads stay local; the
@@ -156,18 +204,28 @@ export function remoteSource({ endpoint, normalize, scope = 'account', headers =
       if (credential.access !== bearer) fail(`${errorPrefix}_CHANGED`);
       return fingerprint(credential);
     },
-    async loadModels({ identity, signal }) {
+    async loadModels({ identity, signal, onNetworkStart, onNetworkEnd }) {
       const credential = await readCredential(signal);
       if (fingerprint(credential) !== identity) fail(`${errorPrefix}_CHANGED`);
+      const models = errorPrefix === 'MODEL_CATALOG';
+      const run = models ? modelTransport(signal, async budget => {
+        onNetworkEnd?.();
+        if (fingerprint(await readCredential(budget)) !== identity) fail('MODEL_CATALOG_CHANGED');
+      }) : request => request(signal);
       async function query(url) {
-        const response = await fetchCatalog(url, { method: 'GET', redirect: 'error', signal,
-          headers: { authorization: `Bearer ${credential.access}`, accept: 'application/json', ...headers(credential) } });
-        if (!response.ok) {
-          await response.body?.cancel();
-          fail([401, 403].includes(response.status) ? `${errorPrefix}_DENIED`
-            : response.status === 429 ? `${errorPrefix}_RATE_LIMIT` : `${errorPrefix}_FAILED`);
-        }
-        return catalogJson(response, errorPrefix);
+        const requestHeaders = { authorization: `Bearer ${credential.access}`, accept: 'application/json', ...headers(credential) };
+        return run(async attempt => {
+          if (models) onNetworkStart?.();
+          const response = await fetchCatalog(url, { method: 'GET', redirect: 'error', signal: attempt, headers: requestHeaders });
+          if (!response.ok) {
+            await discard(response.body, errorPrefix);
+            fail([401, 403].includes(response.status) ? `${errorPrefix}_DENIED`
+              : response.status === 429 ? `${errorPrefix}_RATE_LIMIT` : `${errorPrefix}_FAILED`);
+          }
+          const value = await catalogJson(response, errorPrefix);
+          if (models) { attempt.throwIfAborted(); onNetworkEnd?.(); }
+          return value;
+        });
       }
       return normalize(await query(endpoint(clientVersion)), baseModels, { credential, query });
     },

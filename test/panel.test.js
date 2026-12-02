@@ -381,6 +381,33 @@ test('account model refresh replaces any registered vendor’s names without a m
   }
 });
 
+// small/regression — a catalog connection timeout is not a sign-out. The fixture replaces the settings endpoint.
+test('a catalog network outage labels the displayed list as last verified', async () => {
+  for (const language of ['en', 'zh']) {
+    const state = initialStatus(), account = state.providers[1];
+    account.configured = true; account.credentialKind = 'grant';
+    account.modelCatalog = { source: 'account', state: 'stale', error: 'MODEL_CATALOG_NETWORK', updatedAt: 1000 };
+    account.models = [{ id: 'remote-model', name: 'Remote Model' }, { id: 'remote-second', name: 'Second Model' }];
+    const calls = [], warning = language === 'en' ? /last verified/i : /上次验证/;
+    const panel = await panelHarness({ language, fetch: async (_url, options = {}) => {
+      if (options.method !== 'POST') return Response.json(state);
+      calls.push(JSON.parse(options.body));
+      account.modelCatalog = { ...account.modelCatalog, state: 'ready', error: null, updatedAt: 2000 };
+      return Response.json({ ok: true });
+    } });
+    try {
+      const select = () => panel.within('Kimi Code').find(node => node.type === 'select');
+      assert.match(panel.text(), warning);
+      select().props.onChange({ target: { value: 'remote-second' } });
+      await panel.flush();
+      await panel.click(language === 'en' ? 'Refresh model catalog · no inference request' : '刷新模型目录 · 不发送推理请求');
+      assert.equal(select().props.value, 'remote-second');
+      assert.doesNotMatch(panel.text(), warning);
+      assert.deepEqual(calls, [{ provider: 'kimi-coding', action: 'models' }]);
+    } finally { panel.dispose(); }
+  }
+});
+
 // small/spec — quota is shown only in the sidebar; subscription cards keep auth/model controls.
 test('subscription cards omit quota and keep auth and model controls', async () => {
   for (const language of ['en', 'zh']) {

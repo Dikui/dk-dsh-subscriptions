@@ -603,6 +603,36 @@ test('registered subscription routes use the same remote catalogs and native OAu
       await successful(runtime.adapter.stream(optionsFor(vendor)));
       assert.deepEqual(captured.map(request => request.body.reasoning.effort), ['high', 'low']);
     });
+    // medium/regression — a simulated TLS timeout must not become a minute-long outage or a duplicate send.
+    await t.test('a network-stale catalog stays selectable but cannot send until revalidated', async t => {
+      agent.clearCallHistory();
+      const vendor = vendors[1], { id, model, route } = vendor;
+      metadata(id);
+      const isolated = await mount({ ids: [id] });
+      t.after(() => isolated.unload());
+      await waitForWarmup(0, 2, 'Kimi network recovery');
+      const prior = await isolated.adapter.listModels(route);
+      const disconnected = () => agent.get('https://api.kimi.com').intercept({ method: 'GET', path: '/coding/v1/models' })
+        .replyWithError(Object.assign(new Error('Synthetic TLS timeout'), { code: 'ETIMEDOUT' }));
+      disconnected(); disconnected();
+      assert.equal((await isolated.settings({ action: 'models', provider: id }, 400)).error, 'MODEL_CATALOG_NETWORK');
+      const card = (await isolated.settings()).providers.find(p => p.id === id);
+      assert.equal(card.modelCatalog.state, 'stale');
+      assert.deepEqual(card.models.map(m => m.id), prior.map(m => m.id));
+      assert.deepEqual(await isolated.adapter.listModels(route), prior);
+      assert.equal((await isolated.adapter.resolveModel(route, model)).context.contextWindow, vendor.context);
+      disconnected(); disconnected();
+      await assert.rejects(Array.fromAsync(isolated.adapter.stream(optionsFor(vendor))), { code: 'MODEL_CATALOG_NETWORK' });
+      assert.equal(inferenceCalls().length, 0);
+      disconnected(); metadata(id);
+      const captured = [];
+      inference(vendor, captured);
+      const prepared = await isolated.adapter.prepareCall(route, model);
+      await successful(prepared.stream(optionsFor(vendor)));
+      assert.equal(inferenceCalls().length, 1);
+      assert.equal((await isolated.settings()).providers.find(p => p.id === id).modelCatalog.state, 'ready');
+      agent.assertNoPendingInterceptors();
+    });
     for (const vendor of vendors) await t.test(`${vendor.id} remote failure clears every public model path without static fallback`, async () => {
       agent.clearCallHistory();
       metadata(vendor.id, { status: 503 });
