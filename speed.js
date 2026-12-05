@@ -1,4 +1,4 @@
-import { fail } from './core.js';
+import { fail, SubscriptionError } from './core.js';
 
 const normal = Object.freeze({ id: 'default', name: 'Normal' });
 const validId = value => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(value);
@@ -151,7 +151,15 @@ export function createSpeedSelections({ read, write, readLast = () => undefined,
       const step = choice ? { ...input, ...choice }
         : { ...input, remembered: true, tier: last?.tier ?? 'default', ...(last?.account ? { account: last.account } : {}) };
       steps.set(sessionId, step);
-      const descriptor = await modelFor(input.provider, input.model, signal);
+      let descriptor;
+      try { descriptor = await modelFor(input.provider, input.model, signal); }
+      catch (error) {
+        signal?.throwIfAborted();
+        // Keep the account-bound intent, not a stale descriptor. Prepare and stream
+        // must still authorize the model, and capture must still authorize the tier.
+        if (error instanceof SubscriptionError && error.code === 'MODEL_CATALOG_NETWORK') return;
+        throw error;
+      }
       if (!descriptor) fail('UNKNOWN_MODEL');
       const speed = modelSpeed(descriptor);
       const tier = step.account === descriptor.speedAccount && speed.tiers.length > 1 ? canonicalTier(speed, step.tier) : 'default';

@@ -88,6 +88,8 @@ test('registered subscription routes use the same remote catalogs and native OAu
   const exec = { signal: new AbortController().signal };
   const calls = () => agent.getCallHistory().calls().map(call => [call.method, call.origin, call.path]);
   const inferenceCalls = () => calls().filter(([method, , path]) => method === 'POST' && /responses|completions|\/tools$/.test(path));
+  const disconnectKimi = count => agent.get('https://api.kimi.com').intercept({ method: 'GET', path: '/coding/v1/models' })
+    .replyWithError(Object.assign(new Error('Synthetic TLS timeout'), { code: 'ETIMEDOUT' })).times(count);
   const accessFor = (id, suffix = '') => id === 'openai-codex'
     ? ['SYNTHETIC', Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'SYNTHETIC-ACCOUNT' } })).toString('base64url'), `SYNTHETIC${suffix}`].join('.')
     : `SYNTHETIC-${id}${suffix}`;
@@ -603,6 +605,93 @@ test('registered subscription routes use the same remote catalogs and native OAu
       await successful(runtime.adapter.stream(optionsFor(vendor)));
       assert.deepEqual(captured.map(request => request.body.reasoning.effort), ['high', 'low']);
     });
+    // medium/regression — real DSH normalization + retry middleware, synthetic session projection and offline HTTP.
+    await t.test('the host preserves exhausted catalog failures and owns the remaining stream retry budget', async t => {
+      const hostRequire = module.createRequire(adapterEntry);
+      const load = name => import(pathToFileURL(hostRequire.resolve(`@deepseek-ai/${name}`)).href);
+      const [{ Context }, { LlmError, LlmRuntime }, retry] = await Promise.all([load('cordis'), load('dsh-llm'), load('dsh-llm-retry')]);
+      const ctx = new Context();
+      t.after(() => ctx.fiber.dispose());
+      await ctx.plugin(LlmRuntime);
+      const vendor = vendors[1], { id, route, model } = vendor;
+      metadata(id);
+      const beforeWarmup = calls().length;
+      const isolated = await mount({ ids: [id] });
+      t.after(() => isolated.unload());
+      await waitForWarmup(beforeWarmup, 2, 'host retry fixture');
+      ctx.llm.registerAdapter([route], isolated.adapter);
+      const config = { provider: route, model };
+      const prepared = await ctx.llm.prepareCall(config);
+      const beforeUnload = await ctx.llm.prepareCall(config);
+      agent.clearCallHistory();
+      disconnectKimi(2);
+      await isolated.settings({ action: 'models', provider: id }, 400);
+      disconnectKimi(2);
+      const chunks = await Array.fromAsync(prepared.stream({ ...prepared.config, messages: [] }));
+      assert.equal(calls().length, 4, 'the stream entry runs only the ordinary catalog GETs');
+      assert.equal(chunks.length, 1);
+      assert.equal(chunks[0].type, 'finish');
+      const { kind, failure } = chunks[0].reason;
+      assert.equal(kind, 'error');
+      assert.equal(failure.code, 'TRANSPORT');
+      assert.match(failure.message, /MODEL_CATALOG_NETWORK/);
+      // Feed that finish into the shipped executor at its final remaining attempt. No replay by the plugin.
+      let recover, projection, state = {}, disposeRetry;
+      await retry.apply({ fiber: ctx.fiber, effect(cb) { disposeRetry = cb(); },
+        on(name, listener) { assert.equal(name, 'agent/request-error'); recover = listener; return () => {}; },
+        sessionProjections: { register(spec) { projection = spec; return { stateOf: () => state }; } },
+      });
+      t.after(() => disposeRetry());
+      const session = { append(type, data) { state = projection.apply(state, { type, data }); } };
+      const payload = { agent: { session }, provider: route, turn: 1, step: 1, failure, signal: exec.signal,
+        retryPolicy: { ...prepared.retryPolicy, maxRetries: 1, initialDelayMs: 1, maxDelayMs: 1 } };
+      assert.deepEqual(await recover(payload, () => assert.fail('one retry remains')), { kind: 'retry' });
+      assert.equal(await recover(payload, () => 'exhausted'), 'exhausted');
+      disconnectKimi(4);
+      await assert.rejects(ctx.llm.prepareCall(config), error => {
+        assert.ok(error instanceof LlmError, 'prepare errors bypass stream normalization in the agent loop');
+        assert.equal(error.failure.code, 'TRANSPORT');
+        assert.match(error.failure.message, /MODEL_CATALOG_NETWORK/);
+        assert.equal(error.cause.code, 'MODEL_CATALOG_NETWORK');
+        return true;
+      });
+      assert.equal(calls().length, 8, 'prepare permits exactly two complete catalog validations');
+      // If the second validation is conclusive, its diagnosis wins over the first network failure.
+      disconnectKimi(2); metadata(id, { status: 403 });
+      await assert.rejects(ctx.llm.prepareCall(config), error => error instanceof LlmError && error.failure.code === 'MODEL_CATALOG_DENIED');
+      assert.equal(calls().length, 11);
+      assert.equal(inferenceCalls().length, 0);
+      await isolated.unload();
+      const [terminal] = await Array.fromAsync(beforeUnload.stream({ ...beforeUnload.config, messages: [] }));
+      assert.equal(terminal.reason.kind, 'aborted', 'unload must be visible even without a caller signal');
+      assert.equal(calls().length, 11);
+    });
+    // medium/regression — abort or lose the grant during prepare's network wait; no stale authorization.
+    for (const interrupt of ['caller abort', 'unload', 'logout']) await t.test(`${interrupt} wins during prepare backoff`, async t => {
+      const vendor = vendors[1], { id, route, model } = vendor;
+      const isolated = await mount();
+      t.after(() => isolated.unload());
+      await isolated.settings(); // settle the empty startup warmup before introducing a credential
+      agent.clearCallHistory();
+      isolated.records.set(native.recordKeyFor(id), { kind: 'grant', payload: {
+        type: 'oauth', access: accessFor(id), refresh: 'SYNTHETIC', expires: Date.now() + 3600000,
+      } });
+      disconnectKimi(2);
+      const controller = new AbortController(), reason = new Error('Synthetic caller cancellation');
+      const failed = assert.rejects(isolated.adapter.prepareCall(route, model, controller.signal), error => {
+        if (interrupt === 'caller abort') assert.equal(error, reason);
+        else assert.equal(error.code, interrupt === 'unload' ? 'ABORTED' : 'MISSING_CREDENTIAL');
+        return true;
+      });
+      await eventually(() => isolated.events.length, count => count > 0, 'prepare never exhausted its short GET retry');
+      assert.equal(calls().length, 2);
+      if (interrupt === 'caller abort') controller.abort(reason);
+      else if (interrupt === 'unload') await isolated.unload();
+      else await isolated.settings({ action: 'logout', provider: id });
+      if (interrupt === 'logout') await failed;
+      else await within(failed, 500, 'cancellation must interrupt the backoff');
+      assert.equal(calls().length, 2, 'no new GET or inference without a live caller and grant');
+    });
     // medium/regression — a simulated TLS timeout must not become a minute-long outage or a duplicate send.
     await t.test('a network-stale catalog stays selectable but cannot send until revalidated', async t => {
       agent.clearCallHistory();
@@ -612,22 +701,27 @@ test('registered subscription routes use the same remote catalogs and native OAu
       t.after(() => isolated.unload());
       await waitForWarmup(0, 2, 'Kimi network recovery');
       const prior = await isolated.adapter.listModels(route);
-      const disconnected = () => agent.get('https://api.kimi.com').intercept({ method: 'GET', path: '/coding/v1/models' })
-        .replyWithError(Object.assign(new Error('Synthetic TLS timeout'), { code: 'ETIMEDOUT' }));
-      disconnected(); disconnected();
+      disconnectKimi(2);
       assert.equal((await isolated.settings({ action: 'models', provider: id }, 400)).error, 'MODEL_CATALOG_NETWORK');
       const card = (await isolated.settings()).providers.find(p => p.id === id);
       assert.equal(card.modelCatalog.state, 'stale');
       assert.deepEqual(card.models.map(m => m.id), prior.map(m => m.id));
       assert.deepEqual(await isolated.adapter.listModels(route), prior);
       assert.equal((await isolated.adapter.resolveModel(route, model)).context.contextWindow, vendor.context);
-      disconnected(); disconnected();
-      await assert.rejects(Array.fromAsync(isolated.adapter.stream(optionsFor(vendor))), { code: 'MODEL_CATALOG_NETWORK' });
+      disconnectKimi(2);
+      await assert.rejects(Array.fromAsync(isolated.adapter.stream(optionsFor(vendor))), {
+        code: 'TRANSPORT', message: /MODEL_CATALOG_NETWORK/,
+      });
       assert.equal(inferenceCalls().length, 0);
-      disconnected(); metadata(id);
+      // Both short GET attempts fail; only prepare grants the catalog one more validation.
+      disconnectKimi(2); metadata(id, { context: 200000 });
       const captured = [];
       inference(vendor, captured);
+      const before = calls().length, start = performance.now();
       const prepared = await isolated.adapter.prepareCall(route, model);
+      assert.ok(performance.now() - start >= 1000, 'the extra validation must back off after the short retry');
+      assert.equal(calls().length, before + 3);
+      assert.equal(prepared.model.context.contextWindow, 200000, 'prepare must use the recovered descriptor, not stale');
       await successful(prepared.stream(optionsFor(vendor)));
       assert.equal(inferenceCalls().length, 1);
       assert.equal((await isolated.settings()).providers.find(p => p.id === id).modelCatalog.state, 'ready');
@@ -784,6 +878,37 @@ test('registered subscription routes use the same remote catalogs and native OAu
       });
       assert.deepEqual(calls(), [['POST', 'https://api.x.ai', '/v1/responses']]);
       agent.assertNoPendingInterceptors();
+    });
+    // medium/regression — a Codex answer was truncated; the host's retry then lost the catalog.
+    // Drive the agent loop's two attempts through the shipped adapter. MockAgent supplies every byte.
+    await t.test('a truncated Codex answer can finish on the host retry after the catalog reconnects', async t => {
+      const vendor = vendors[0], options = optionsFor(vendor);
+      metadata(vendor.id);
+      const isolated = await mount({ ids: [vendor.id] });
+      try {
+        const first = await isolated.adapter.prepareCall(vendor.route, vendor.model);
+        const pool = agent.get('https://chatgpt.com');
+        const response = { method: 'POST', path: '/backend-api/codex/responses' };
+        const truncated = responseSse('partial').trimEnd().split('\n\n').slice(0, -1).join('\n\n') + '\n\n';
+        pool.intercept(response).reply(200, truncated, { headers: { 'content-type': 'text/event-stream' } });
+        agent.clearCallHistory();
+        const interrupted = await Array.fromAsync(first.stream(options));
+        assert.ok(interrupted.some(chunk => chunk.type === 'text-delta' && chunk.text === 'partial'));
+        assert.equal(interrupted.at(-1)?.reason?.failure?.code, 'TRANSPORT');
+
+        // The original answer ran longer than the catalog TTL. The next attempt's first
+        // sync loses both GETs; no user action or new inference POST is needed to revalidate.
+        t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 60001 });
+        pool.intercept({ method: 'GET', path: /^\/backend-api\/codex\/models\?/ })
+          .replyWithError(Object.assign(new Error('synthetic connection reset'), { code: 'ECONNRESET' })).times(2);
+        metadata(vendor.id);
+        const retry = await isolated.adapter.prepareCall(vendor.route, vendor.model);
+        assert.equal(inferenceCalls().length, 1, 'catalog recovery must not replay the interrupted POST');
+        inference(vendor, []);
+        await successful(retry.stream(options));
+        assert.equal(inferenceCalls().length, 2, 'only the host starts the second inference');
+        agent.assertNoPendingInterceptors();
+      } finally { await isolated.unload(); }
     });
     agent.assertNoPendingInterceptors();
   } finally {

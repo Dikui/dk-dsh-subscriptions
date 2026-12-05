@@ -1,7 +1,8 @@
 import { createRequire, findPackageJSON } from 'node:module';
 import { pathToFileURL } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { PiAiAdapter, recordKeyFor } from '@deepseek-ai/dsh-llm-pi-ai';
-import { createHttpHandler, createSubscriptions, fail, PROVIDERS, subscriptionBindings } from './core.js';
+import { createHttpHandler, createSubscriptions, fail, PROVIDERS, SubscriptionError, subscriptionBindings } from './core.js';
 import { createAutoProxy } from './network.js';
 import { createAccountModels, createAccountQuota } from './models.js';
 import { accountQuotaSources, opencodeGoQuotaSource } from './quota-sources.js';
@@ -31,7 +32,7 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
   const { builtinProviders } = await import(new URL('./dist/providers/all.js', pathToFileURL(piManifest)).href);
   const { createModels } = await import(new URL('./dist/models.js', pathToFileURL(piManifest)).href);
   const { default: piPackage } = await import(pathToFileURL(piManifest).href, { with: { type: 'json' } });
-  const { isAgentLoopRequest } = await import(createRequire(adapterUrl).resolve('@deepseek-ai/dsh-llm'));
+  const { isAgentLoopRequest, LlmError } = await import(createRequire(adapterUrl).resolve('@deepseek-ai/dsh-llm'));
   const catalog = builtinProviders();
   let speedSelections;
   const network = await createAutoProxy(() => createRequire(adapterUrl)('undici'));
@@ -89,10 +90,37 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
     native.getAllModels = models.getModels;
   }
   const modelsForRoute = route => accountModels.get(PROVIDERS.find(provider => provider.route === route)?.id);
+  const callSignal = signal => signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+  const catalogDisconnect = error => error instanceof SubscriptionError && error.code === 'MODEL_CATALOG_NETWORK';
   async function ensureAccountModels(provider, signal) {
     const models = modelsForRoute(provider);
     if (!models) fail('MODEL_CATALOG_UNAVAILABLE');
-    await models.ensure({ retryNetwork: true, signal: signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal });
+    await models.ensure({ retryNetwork: true, signal });
+  }
+  // The agent prepares outside request-error recovery. Only that boundary gets another
+  // validation; at stream entry DSH owns retry policy, budget and the next attempt.
+  async function validateCallCatalog(provider, signal, preparing = false) {
+    try {
+      try { await ensureAccountModels(provider, signal); }
+      catch (error) {
+        if (!preparing || !catalogDisconnect(error) || signal.aborted) throw error;
+        await delay(1000, undefined, { signal });
+        await ensureAccountModels(provider, signal);
+      }
+      signal.throwIfAborted();
+    } catch (error) {
+      if (lifetime.signal.aborted && signal.reason === lifetime.signal.reason) {
+        throw new LlmError('Subscription adapter unloaded', 'ABORTED', { cause: signal.reason });
+      }
+      signal.throwIfAborted();
+      if (catalogDisconnect(error)) {
+        // pi-ai retains only the message when the late Speed payload check fails.
+        throw new LlmError('MODEL_CATALOG_NETWORK: network connection to the model catalog failed', 'TRANSPORT', { cause: error });
+      }
+      // Only LlmError keeps its classification at turn/end when prepare fails.
+      if (preparing && error instanceof SubscriptionError) throw LlmError.fromFailure({ code: error.code, message: error.message }, { cause: error });
+      throw error;
+    }
   }
   class SubscriptionAdapter extends PiAiAdapter {
     modelInfo(snapshot, provider, model) {
@@ -104,8 +132,8 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
       return info;
     }
     async *streamWithSnapshot(options, snapshot) {
-      const signal = options.signal ? AbortSignal.any([options.signal, lifetime.signal]) : lifetime.signal;
-      await ensureAccountModels(options.provider, signal);
+      const signal = callSignal(options.signal);
+      await validateCallCatalog(options.provider, signal);
       const models = modelsForRoute(options.provider);
       const live = models.getModels().find(model => model.id === options.model);
       if (!live) fail('UNKNOWN_MODEL');
@@ -122,7 +150,7 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
           streamSimple: (model, context, nativeOptions) => profile.streamSimple(model, context, withSpeedPayload(nativeOptions, tier, async () => {
             // pi-ai may have waited on attachments or rotated OAuth after entry.
             // Before adding a billable field, fence the actual bearer and canonical tier.
-            await models.ensure({ retryNetwork: true, signal: nativeOptions.signal });
+            await validateCallCatalog(options.provider, nativeOptions.signal ?? signal);
             const grant = await bindings.auth.credentials.read(options.provider, { signal: nativeOptions.signal });
             const bearer = nativeOptions.apiKey ?? new Headers(nativeOptions.headers).get('authorization')?.replace(/^Bearer\s+/i, '');
             if (!grant || grant.access !== bearer || speedAccountOf(grant) !== live.speedAccount) fail('SPEED_MODEL_CHANGED');
@@ -156,7 +184,7 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
         inputModalities: [...(model.input ?? [])] }));
     }
     async resolveModel(provider, model, signal) {
-      signal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+      signal = callSignal(signal);
       signal.throwIfAborted();
       const models = modelsForRoute(provider);
       // A supported route without a configured model source must not resolve the SDK's
@@ -176,7 +204,8 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
       return super.resolveModel(provider, model, signal);
     }
     async prepareCall(provider, model, signal) {
-      await ensureAccountModels(provider, signal);
+      signal = callSignal(signal);
+      await validateCallCatalog(provider, signal, true);
       if (!modelsForRoute(provider)) return super.prepareCall(provider, model, signal);
       const snapshot = this.current();
       const descriptor = this.modelOf(snapshot, provider, model);
@@ -192,13 +221,13 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
   await ctx.inject?.(['agents', 'storageDomain'], async scope => {
     const selections = await createSpeedHost(scope, { adapterUrl, isConversation: isAgentLoopRequest,
       modelFor: async (provider, model, signal) => {
-        await ensureAccountModels(provider, signal);
+        await ensureAccountModels(provider, callSignal(signal));
         return adapter.modelOf(adapter.current(), provider, model);
       },
       displayModelFor: async (provider, model, signal) => {
         const models = modelsForRoute(provider);
         if (!models) fail('MODEL_CATALOG_UNAVAILABLE');
-        signal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+        signal = callSignal(signal);
         const view = await models.observe({ signal });
         if (view.failure || view.error || view.missing) fail(view.failure ?? view.error ?? 'MISSING_CREDENTIAL');
         if (!view.current) await models.ensure({ signal });

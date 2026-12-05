@@ -126,16 +126,44 @@ test('session Speed survives native streamSimple conversion into the actual Code
       const decoded = new Headers(headers).get('content-encoding') === 'zstd' ? zstdDecompressSync(bytes) : bytes;
       captured.push(JSON.parse(decoded.toString('utf8'))); return response('ok');
     }, { headers: { 'content-type': 'text/event-stream' } }).times(4);
-    async function stream(sessionId, prepared = null) {
+    async function collect(sessionId, prepared) {
       const options = { provider, model, sessionId, maxTokens: 16, reasoningEffort: 'high',
         messages: [{ role: 'user', content: [{ type: 'text', text: 'Synthetic' }] }] };
       markAgentLoopRequest(options);
       prepared ??= await adapter.prepareCall(provider, model);
       // The real runtime may clone after file/image/tool projection. The
       // llm/stream observer must retain provenance without mutating the envelope.
-      const chunks = await Array.fromAsync(listeners.get('llm/stream')(options, () => prepared.stream({ ...options })));
+      return Array.fromAsync(listeners.get('llm/stream')(options, () => prepared.stream({ ...options })));
+    }
+    async function stream(sessionId, prepared) {
+      const chunks = await collect(sessionId, prepared);
       assert.ok(chunks.some(chunk => chunk.type === 'finish' && chunk.reason.kind === 'stop'), JSON.stringify(chunks));
     }
+    // With Speed installed pre-step also performs a strict check. A classified
+    // disconnect there must reach prepare, without granting a send or losing the step's tier.
+    t.mock.timers.tick(60001);
+    mock.get('https://chatgpt.com').intercept(catalogRoute)
+      .replyWithError(Object.assign(new Error('Synthetic disconnect'), { code: 'ECONNRESET' })).times(2);
+    await boundary('session-a');
+    assert.equal(captured.length, 0);
+    mock.get('https://chatgpt.com').intercept(catalogRoute).reply(200, catalog);
+    // Metadata can also expire after entry, during native auth. The Fast payload
+    // fence must fail before POST; only the host may spend a retry on this failure.
+    const beforeExpiry = await adapter.prepareCall(provider, model);
+    const resolveKey = adapter.config.resolveApiKey;
+    const expireOnAuth = t.mock.method(adapter.config, 'resolveApiKey', async (...args) => {
+      t.mock.timers.tick(60001); return resolveKey(...args);
+    });
+    mock.get('https://chatgpt.com').intercept(catalogRoute)
+      .replyWithError(Object.assign(new Error('Synthetic disconnect'), { code: 'ECONNRESET' })).times(2);
+    try {
+      const chunks = await collect('session-a', beforeExpiry);
+      const { kind, failure } = chunks.find(chunk => chunk.type === 'finish').reason;
+      assert.equal(kind, 'error'); assert.equal(failure.code, 'TRANSPORT');
+      assert.match(failure.message, /MODEL_CATALOG_NETWORK/);
+      assert.equal(captured.length, 0);
+    } finally { expireOnAuth.mock.restore(); }
+    mock.get('https://chatgpt.com').intercept(catalogRoute).reply(200, catalog);
     await stream('session-a'); await stream('session-b');
     assert.equal(captured[0].service_tier, 'priority');
     assert.equal(captured[0].reasoning.effort, 'high'); assert.equal(captured[0].model, model);
@@ -169,7 +197,6 @@ test('session Speed survives native streamSimple conversion into the actual Code
     await request('speed-select', 'session-a', 'priority', true); await boundary('session-a');
     const beforeSwitch = await adapter.prepareCall(provider, model);
     // The native SDK resolves OAuth lazily, after the stream's initial catalog check.
-    const resolveKey = adapter.config.resolveApiKey;
     const switchDuringAuth = t.mock.method(adapter.config, 'resolveApiKey', async (...args) => {
       records.set(key, { kind: 'grant', payload: { ...records.get(key).payload, accountId: 'SYNTHETIC-B' } });
       return resolveKey(...args);
