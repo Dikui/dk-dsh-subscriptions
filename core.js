@@ -1,4 +1,10 @@
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+// The paid settings test must carry its panel's grant fence through host-owned
+// preparation/retries, without putting it in serializable model options.
+const testAccount = new AsyncLocalStorage();
+export const currentTestAccountGuard = () => testAccount.getStore();
 
 export const PROVIDERS = Object.freeze([
   { id: 'openai-codex', name: 'OpenAI · ChatGPT', route: 'subscription-openai-codex' },
@@ -117,6 +123,12 @@ function safeNotice(notice) {
 
 export function createSubscriptions({ authorization, credentials, llm, catalog, keyFor, accountModels = new Map(), accountQuotas = new Map(), vendorTools, readQuotaKey, timeoutMs = 15 * 60 * 1000 }) {
   let disposed = false;
+  const scopeKey = randomBytes(32);
+  const scopeFor = (id, grant) => grant && createHmac('sha256', scopeKey)
+    .update(JSON.stringify([id, grant.accountId, grant.subject, grant.refresh, grant.access])).digest('base64url');
+  function checkScope(id, grant, viewScope) {
+    if (!grant || typeof viewScope !== 'string' || scopeFor(id, grant) !== viewScope) fail('ACCOUNT_CHANGED');
+  }
   const attempts = new Map();
   const tests = new Map();
   const loggingOut = new Set();
@@ -136,12 +148,9 @@ export function createSubscriptions({ authorization, credentials, llm, catalog, 
     if (p.quotaOnly) fail('UNAVAILABLE');
     return p;
   }
-  async function configured(id, signal) {
-    if (QUOTA_ONLY_PROVIDERS.some(p => p.id === id)) {
-      if (!readQuotaKey) return false;
-      return !!(await readQuotaKey(id, signal));
-    }
-    return !!oauthRecord(await credentials.readRecord(keyFor(id)));
+  async function quotaCredential(id, signal) {
+    if (QUOTA_ONLY_PROVIDERS.some(p => p.id === id)) return readQuotaKey?.(id, signal);
+    return oauthRecord(await credentials.readRecord(keyFor(id)));
   }
   function active(id, attemptId) {
     const attempt = attempts.get(id);
@@ -170,6 +179,9 @@ export function createSubscriptions({ authorization, credentials, llm, catalog, 
     });
   }
   async function ensureModels(id, options) {
+    // The credential read preceding this call may have outlived the plugin.
+    if (disposed) fail('UNAVAILABLE');
+    options?.signal?.throwIfAborted();
     const models = accountModels.get(id);
     if (!models) fail('MODEL_CATALOG_UNAVAILABLE');
     await models.ensure(options);
@@ -182,7 +194,7 @@ export function createSubscriptions({ authorization, credentials, llm, catalog, 
     // metadata query other readers are still waiting on (see models.js ensure).
     if (disposed) return quota.status();
     if (signal?.aborted) fail('CANCELLED');
-    if (isConfigured === undefined) isConfigured = await configured(id, signal);
+    if (isConfigured === undefined) isConfigured = !!(await quotaCredential(id, signal));
     if (disposed) return quota.status();
     if (signal?.aborted) fail('CANCELLED');
     // Connectivity may have changed while the credential was read; never mix a signed-out account with a cached snapshot.
@@ -199,15 +211,22 @@ export function createSubscriptions({ authorization, credentials, llm, catalog, 
   // Narrow read for the composer badge: no catalog, auth attempt or account identity.
   async function quotaState(id, signal) {
     provider(id);
-    const isConfigured = await configured(id, signal);
-    return { provider: id, configured: isConfigured, quota: await quotaStatus(id, signal, isConfigured) };
+    const isConfigured = !!(await quotaCredential(id, signal));
+    const state = await quotaStatus(id, signal, isConfigured);
+    if (!isConfigured || disposed || !accountQuotas.has(id)) return { provider: id, configured: isConfigured, quota: state };
+    // Just like full status, the badge pairs its windows with a final local credential read.
+    // A replacement, logout or overlapping login gets no windows from the previous grant.
+    const current = await quotaCredential(id, signal);
+    if (signal?.aborted) fail('CANCELLED');
+    const display = !disposed && !loggingOut.has(id) && attempts.get(id)?.state !== 'running' && current;
+    return { provider: id, configured: !!current, quota: accountQuotas.get(id).statusFor(display) };
   }
   async function refreshQuota(id, signal) {
     provider(id);
     if (disposed) fail('UNAVAILABLE');
     signal?.throwIfAborted();
     if (!accountQuotas.has(id)) fail('QUOTA_UNSUPPORTED');
-    if (!(await configured(id, signal))) fail('MISSING_CREDENTIAL');
+    if (!(await quotaCredential(id, signal))) fail('MISSING_CREDENTIAL');
     if (disposed) fail('UNAVAILABLE');
     signal?.throwIfAborted();
     if (loggingOut.has(id) || tests.has(id) || attempts.get(id)?.state === 'running') fail('ALREADY_IN_FLIGHT');
@@ -218,49 +237,33 @@ export function createSubscriptions({ authorization, credentials, llm, catalog, 
     if (!p.route || !supported.has(p.id)) return { ...p, available: false, configured: false, credentialKind: null, models: [],
       modelCatalog: { source: 'none', state: 'unavailable', error: null, updatedAt: null },
       ...(includeQuota ? { quota: unsupportedQuota() } : {}), attempt: null };
-    let record = await credentials.readRecord(keyFor(p.id));
+    const initial = oauthRecord(await credentials.readRecord(keyFor(p.id)));
     const flow = authorization.describe(keyFor(p.id));
-    let modelCatalog = { source: 'none', state: 'unavailable', error: 'MODEL_CATALOG_UNAVAILABLE', updatedAt: null };
-    if (accountModels.get(p.id)) {
-      const models = accountModels.get(p.id);
-      if (!oauthRecord(record)) models?.clear();
-      let error;
-      if (oauthRecord(record) && attempts.get(p.id)?.state !== 'running' && !loggingOut.has(p.id)) {
-        try { await ensureModels(p.id, { signal }); } catch (cause) { error = safeError(cause).error; }
-      }
-      modelCatalog = models?.status() ?? { source: 'account', state: 'unloaded', error: null, updatedAt: null };
-      if (error && !(modelCatalog.state === 'stale' && error === modelCatalog.error)) {
-        modelCatalog = { ...modelCatalog, source: 'account', state: 'error', error, updatedAt: null };
+    const modelCache = accountModels.get(p.id), quotaCache = accountQuotas.get(p.id);
+    const busy = () => disposed || attempts.get(p.id)?.state === 'running' || loggingOut.has(p.id);
+    let loadError;
+    if (modelCache) {
+      if (!initial) modelCache.clear();
+      else if (!busy()) {
+        try { await ensureModels(p.id, { signal }); } catch (cause) { loadError = safeError(cause).error; }
       }
     }
-    let quota;
     if (includeQuota) await quotaStatus(p.id, signal);
-    // A logout can land while this read waits on the model catalog; report the
-    // credential that is current when the result is built, not the one from entry.
-    record = await credentials.readRecord(keyFor(p.id));
-    if (includeQuota) {
-      const quotaCache = accountQuotas.get(p.id);
-      if (quotaCache && (!oauthRecord(record) || disposed || attempts.get(p.id)?.state === 'running' || loggingOut.has(p.id))) quotaCache.clear();
-      quota = quotaCache?.status() ?? unsupportedQuota();
-    }
-    const canDisplay = () => oauthRecord(record) && !disposed && !loggingOut.has(p.id) && attempts.get(p.id)?.state !== 'running';
-    let display = [];
-    if (canDisplay() && ['ready', 'stale'].includes(modelCatalog.state)) {
-      const cache = accountModels.get(p.id);
-      // Recheck the grant after quota/credential reads; never export descriptors from
-      // another account. observe() validates identity locally without waiting on the network.
-      if (cache.observe) {
-        const view = await cache.observe({ signal });
-        const { source, scope, state, error, updatedAt } = view;
-        modelCatalog = { source, scope, state, error, updatedAt };
-        if (view.current && canDisplay()) display = view.models;
-      } else if (modelCatalog.state === 'ready') display = catalog.find(item => item.id === p.id).getModels();
-    }
-    if (!canDisplay() && ['ready', 'stale'].includes(modelCatalog.state)) {
-      modelCatalog = { ...modelCatalog, state: 'unloaded', error: null, updatedAt: null };
+    // No await between this read and the response. A different reader may have
+    // refreshed either cache: only project metadata owned by this exact grant.
+    const record = await credentials.readRecord(keyFor(p.id)), grant = oauthRecord(record);
+    const displayGrant = !busy() && grant;
+    const viewScope = scopeFor(p.id, grant);
+    const quota = includeQuota && (quotaCache?.statusFor(displayGrant) ?? unsupportedQuota());
+    const { models: display, ...modelCatalog } = modelCache?.snapshotFor(displayGrant) ?? {
+      source: 'none', state: 'unavailable', error: 'MODEL_CATALOG_UNAVAILABLE', updatedAt: null, models: [],
+    };
+    // A failed initial credential lookup can leave no cache owner to report the error.
+    if (loadError && displayGrant && modelCatalog.state === 'unloaded' && viewScope === scopeFor(p.id, initial)) {
+      modelCatalog.state = 'error'; modelCatalog.error = loadError;
     }
     return { ...p, available: !!flow?.methods.some(method => method.id === 'oauth'),
-      configured: !!oauthRecord(record), credentialKind: record?.kind ?? null,
+      configured: !!grant, viewScope, credentialKind: record?.kind ?? null,
       models: display.map(({ id, name }) => ({ id, name })),
       modelCatalog, ...(includeQuota ? { quota } : {}), attempt: publicAttempt(attempts.get(p.id)) };
   }
@@ -330,21 +333,20 @@ export function createSubscriptions({ authorization, credentials, llm, catalog, 
     attempt.prompt.settle(value);
     return { ok: true };
   }
-  async function logout(id) {
+  async function logout(id, viewScope) {
     authProvider(id);
-    if (loggingOut.has(id)) fail('ALREADY_IN_FLIGHT');
+    if (typeof viewScope !== 'string' || !viewScope) fail('ACCOUNT_CHANGED');
+    if (loggingOut.has(id) || attempts.get(id)?.state === 'running') fail('ALREADY_IN_FLIGHT');
     if (tests.has(id)) fail('TEST_IN_PROGRESS');
     loggingOut.add(id); // Reserve before the first await; do not orphan a newer login.
     const attempt = attempts.get(id);
     try {
-      if (attempt?.state === 'running') await cancel(id, attempt.id);
       // The service has no conditional-delete primitive. Clear secrets under its
       // shared writer lock instead; a non-credential marker also blocks ambient
       // fallback in the official resolver. Never read-then-delete another writer.
       await credentials.modifyRecord(keyFor(id), record => {
         if (authorization.describe(keyFor(id))?.inFlight) fail('ALREADY_IN_FLIGHT');
-        if (!record || (record.kind === 'grant' && record.payload?.type === 'subscription-revoked')) return undefined;
-        if (!oauthRecord(record)) fail('NOT_SUBSCRIPTION_CREDENTIAL');
+        checkScope(id, oauthRecord(record), viewScope);
         return { kind: 'grant', payload: { type: 'subscription-revoked' } };
       });
       if (attempts.get(id) === attempt) attempts.delete(id);
@@ -353,27 +355,48 @@ export function createSubscriptions({ authorization, credentials, llm, catalog, 
       return { ok: true };
     } finally { loggingOut.delete(id); }
   }
-  async function test(id, model, signal) {
+  async function test(id, model, viewScope, signal) {
     const p = authProvider(id);
+    if (typeof viewScope !== 'string' || !viewScope) fail('ACCOUNT_CHANGED');
     if (loggingOut.has(id) || attempts.get(id)?.state === 'running') fail('ALREADY_IN_FLIGHT');
     if (tests.has(id)) fail('TEST_IN_PROGRESS');
     const controller = new AbortController();
+    const requestSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(60000), ...(signal ? [signal] : [])]);
+    const checkCurrent = async () => checkScope(id, oauthRecord(await credentials.readRecord(keyFor(id))), viewScope);
     tests.set(id, controller);
     try {
-      const requestSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(60000), ...(signal ? [signal] : [])]);
-      if (!oauthRecord(await credentials.readRecord(keyFor(id)))) fail('MISSING_CREDENTIAL');
+      await checkCurrent();
       await ensureModels(id, { retryNetwork: true, signal: requestSignal });
+      await checkCurrent();
       requestSignal.throwIfAborted();
       const models = catalog.find(item => item.id === id).getModels();
       if (!models.some(item => item.id === model)) fail('UNKNOWN_MODEL');
-      let text = '', finish;
-      for await (const chunk of llm.stream({ provider: p.route, model, maxTokens: 256, signal: requestSignal,
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'Coding connection test: what does JavaScript String(1 + 1) return? Reply with just the result.' }] }] })) {
-        if (chunk.type === 'text-delta') text = (text + chunk.text).slice(0, 2000);
-        if (chunk.type === 'finish') finish = chunk.reason.kind;
-      }
-      if (!text || !['stop', 'max-tokens'].includes(finish)) fail('TEST_FAILED');
-      return { ok: true, model, text };
+      // Native adapters may wrap a rejected payload hook in a generic finish/error.
+      // Abort retries and preserve the actionable settings error across that boundary.
+      const guard = (route, grant, bearer) => {
+        requestSignal.throwIfAborted();
+        if (route !== p.route || !grant || scopeFor(id, grant) !== viewScope || grant.access !== bearer) {
+          controller.abort(new SubscriptionError('ACCOUNT_CHANGED'));
+          throw controller.signal.reason;
+        }
+      };
+      try {
+        return await testAccount.run(guard, async () => {
+          let text = '', finish;
+          for await (const chunk of llm.stream({ provider: p.route, model, maxTokens: 256, signal: requestSignal,
+            messages: [{ role: 'user', content: [{ type: 'text', text: 'Coding connection test: what does JavaScript String(1 + 1) return? Reply with just the result.' }] }] })) {
+            if (chunk.type === 'text-delta') text = (text + chunk.text).slice(0, 2000);
+            if (chunk.type === 'finish') finish = chunk.reason.kind;
+          }
+          if (!text || !['stop', 'max-tokens'].includes(finish)) fail('TEST_FAILED');
+          return { ok: true, model, text };
+        });
+      } finally { requestSignal.throwIfAborted(); }
+    } catch (error) {
+      requestSignal.throwIfAborted();
+      // The shared catalog or host may have rejected before the native guard ran.
+      if (!(error instanceof SubscriptionError && error.code === 'ACCOUNT_CHANGED')) await checkCurrent();
+      throw error;
     } finally { tests.delete(id); }
   }
   function dispose() {
@@ -417,13 +440,13 @@ export function createHttpHandler(api) {
       let body;
       try { body = JSON.parse(raw); } catch { fail('INVALID_REQUEST'); }
       if (!body || typeof body !== 'object' || Array.isArray(body)) fail('INVALID_REQUEST');
-      const { action, provider, attemptId, promptId, value, model } = body;
+      const { action, provider, attemptId, promptId, value, model, viewScope } = body;
       switch (action) {
         case 'login': return json(api.login(provider));
         case 'answer': return json(api.answer(provider, attemptId, promptId, value));
         case 'cancel': return json(await api.cancel(provider, attemptId));
-        case 'logout': return json(await api.logout(provider));
-        case 'test': return json(await api.test(provider, model, request.signal));
+        case 'logout': return json(await api.logout(provider, viewScope));
+        case 'test': return json(await api.test(provider, model, viewScope, request.signal));
         case 'models': return json(await api.refreshModels(provider, request.signal));
         case 'quota': return json(await api.refreshQuota(provider, request.signal));
         case 'quota-state': return json(await api.quotaState(provider, request.signal));

@@ -68,31 +68,53 @@ function canonicalTier(speed, value) {
 
 // One interface owns validation, durable per-session/model selection and request
 // snapshots. Storage is a host sidecar, never a prompt or an experimental log event.
-// readLast/writeLast remember the latest choice for the model it was made on, so
-// new sessions inherit it while switching models returns to Normal.
+// The latest explicit choice is scoped to one account/provider/model. A session
+// copies it (or Normal) on first observation/use rather than following later clicks.
 export function createSpeedSelections({ read, write, readLast = () => undefined, writeLast = async () => {},
   modelFor, displayModelFor = modelFor, viewScope, sessionExists, validateSelection = () => {} }) {
   const pending = new Map(), steps = new Map();
-  const key = (provider, model) => JSON.stringify([provider, model]);
+  const matchesChoice = (choice, input, account) => choice.provider === input.provider
+    && choice.model === input.model && choice.account === account;
   function check({ sessionId, provider, model }) {
     if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 200 || !sessionExists(sessionId)) fail('SPEED_SESSION_UNAVAILABLE');
     if (typeof provider !== 'string' || typeof model !== 'string' || !model || model.length > 200) fail('UNKNOWN_MODEL');
   }
-  function choiceFor({ sessionId, provider, model }) {
-    return read(sessionId)?.choices?.find(choice => choice.provider === provider && choice.model === model);
+  function choiceFor(input, account) {
+    return read(input.sessionId)?.choices?.find(choice => matchesChoice(choice, input, account));
   }
-  function remembered(input, descriptor) {
-    const last = readLast(input.provider);
-    if (!last || last.model !== input.model) return undefined;
-    // Without a descriptor the account check is deferred to capture().
-    return descriptor && last.account !== descriptor.speedAccount ? undefined : last;
+  function remembered(input, account, speed) {
+    const last = readLast(input.provider, input.model, account);
+    return last?.model === input.model && last.account === account ? canonicalTier(speed, last.tier) ?? 'default' : 'default';
   }
-  function selected(input, descriptor, speed) {
-    const choice = choiceFor(input);
-    if (choice) return choice.account === descriptor?.speedAccount ? choice.tier ?? 'default' : 'default';
-    const last = remembered(input, descriptor);
-    // A remembered tier only applies while the current model still offers it.
-    return last ? canonicalTier(speed, last.tier) ?? 'default' : 'default';
+  function save(input, choice) {
+    const choices = (read(input.sessionId)?.choices ?? []).filter(row => !matchesChoice(row, input, choice.account));
+    if (choices.length >= 1000) fail('SPEED_SELECTION_LIMIT');
+    return write(input.sessionId, { choices: [...choices, choice] });
+  }
+  // Table reads are synchronous but read/merge/write is not atomic. Serialize
+  // per-session writes (including first bindings); unrelated sessions stay local.
+  function queued(sessionId, prepared, commit) {
+    const previous = pending.get(sessionId);
+    const operation = Promise.allSettled([previous, prepared]).then(([, result]) => {
+      if (result.status === 'rejected') throw result.reason;
+      return commit(result.value, !!previous);
+    });
+    pending.set(sessionId, operation);
+    return operation.finally(() => { if (pending.get(sessionId) === operation) pending.delete(sessionId); });
+  }
+  function bind(input, model, signal) {
+    const account = model.speedAccount;
+    const existing = choiceFor(input, account);
+    if (existing && !pending.has(input.sessionId)) return existing;
+    return queued(input.sessionId, undefined, async () => {
+      signal?.throwIfAborted();
+      const saved = choiceFor(input, account);
+      if (saved) return saved;
+      const choice = { provider: input.provider, model: input.model, ...(account ? { account } : {}),
+        tier: remembered(input, account, modelSpeed(model)), inherited: true };
+      await save(input, choice);
+      return choice;
+    });
   }
   async function display(input, signal) {
     check(input);
@@ -100,44 +122,61 @@ export function createSpeedSelections({ read, write, readLast = () => undefined,
     if (!model) fail('UNKNOWN_MODEL');
     return model;
   }
-  function stateOf(input, model) {
-    const speed = modelSpeed(model), wanted = speed.tiers.length > 1 ? selected(input, model, speed) : 'default';
-    const tier = canonicalTier(speed, wanted);
+  function selectedTier(choice, speed) {
+    if (speed.tiers.length < 2) return 'default';
+    return canonicalTier(speed, choice.tier) ?? (choice.inherited ? 'default' : undefined);
+  }
+  function stateOf(input, model, choice) {
+    const speed = modelSpeed(model), tier = selectedTier(choice, speed);
     return { sessionId: input.sessionId, provider: input.provider, model: input.model,
       source: speed.source, tiers: speed.tiers, selected: tier ?? 'default', stale: tier === undefined,
       ...(viewScope ? { viewScope: viewScope(input, model.speedAccount) } : {}) };
   }
-  async function state(input, signal) { return stateOf(input, await display(input, signal)); }
+  async function state(input, signal) {
+    const model = await display(input, signal);
+    validateSelection(input);
+    return stateOf(input, model, await bind(input, model, signal));
+  }
   async function select(input, signal) {
     check(input);
     // Reserve the click's queue position synchronously, even if its identity read
     // is slow or fails. Later saves cannot overtake a pending write.
-    const previous = pending.get(input.sessionId);
-    const operation = Promise.allSettled([previous, display(input, signal)]).then(async ([, observed]) => {
+    return queued(input.sessionId, display(input, signal), async (model, waited) => {
       signal?.throwIfAborted();
-      if (observed.status === 'rejected') throw observed.reason;
-      const model = observed.value, account = model.speedAccount;
+      const account = model.speedAccount;
       if (viewScope && input.viewScope !== viewScope(input, account)) fail('SPEED_MODEL_CHANGED');
       const tier = canonicalTier(modelSpeed(model), input.tier);
       if (tier === undefined) fail('UNSUPPORTED_SPEED');
       if (tier !== 'default' && input.confirmed !== true) fail('SPEED_CONFIRMATION_REQUIRED');
-      if (previous) {
-        const latest = await display(input, signal);
-        if (latest.speedAccount !== account) fail('SPEED_MODEL_CHANGED');
-        if (canonicalTier(modelSpeed(latest), input.tier) !== tier) fail('UNSUPPORTED_SPEED');
+      if (waited) {
+        model = await display(input, signal);
+        if (model.speedAccount !== account) fail('SPEED_MODEL_CHANGED');
+        if (canonicalTier(modelSpeed(model), input.tier) !== tier) fail('UNSUPPORTED_SPEED');
       }
-      const choices = (read(input.sessionId)?.choices ?? []).filter(choice => key(choice.provider, choice.model) !== key(input.provider, input.model));
-      // An explicit Normal is stored too, so it overrides the remembered tier.
-      choices.push({ provider: input.provider, model: input.model, tier, ...(account ? { account } : {}) });
-      if (choices.length > 1000) fail('SPEED_SELECTION_LIMIT');
       signal?.throwIfAborted();
       validateSelection(input);
-      await write(input.sessionId, { choices });
-      await writeLast(input.provider, { model: input.model, tier, ...(account ? { account } : {}) });
+      // An explicit Normal is stored too, so it overrides the remembered tier.
+      const choice = { provider: input.provider, model: input.model, tier, ...(account ? { account } : {}) };
+      await save(input, choice);
+      await writeLast(input.provider, choice);
+      return stateOf(input, model, choice);
     });
-    pending.set(input.sessionId, operation);
-    try { await operation; } finally { if (pending.get(input.sessionId) === operation) pending.delete(input.sessionId); }
-    return state(input, signal);
+  }
+  function choiceAtStep(step, model, signal) {
+    return step.atEntry?.find(row => matchesChoice(row, step, model.speedAccount)) ?? bind(step, model, signal);
+  }
+  function snapshot(step, choice, speed) {
+    const tier = selectedTier(choice, speed);
+    if (tier === undefined) fail('UNSUPPORTED_SPEED');
+    Object.assign(step, { account: choice.account, inherited: choice.inherited, tier });
+    delete step.atEntry;
+  }
+  function forRequest(step, model, speed) {
+    if (speed.tiers.length < 2) return undefined; // No capability: leave the wire request untouched.
+    if (step.account !== model.speedAccount) return 'default';
+    if (speed.tiers.some(tier => tier.id === step.tier)) return step.tier;
+    if (step.inherited) return 'default';
+    fail('UNSUPPORTED_SPEED'); // Never reinterpret a step's canonical id as a new alias.
   }
   return {
     state, select,
@@ -145,11 +184,11 @@ export function createSpeedSelections({ read, write, readLast = () => undefined,
     // user changes Speed while the model is working. No selection leaks to tools.
     async beginStep(sessionId, selection, signal) {
       const input = { sessionId, provider: selection.provider, model: selection.model };
-      const choice = choiceFor(input), last = choice ? undefined : remembered(input);
-      // A remembered tier is snapshotted like an explicit choice; when metadata
-      // drops it before the request, capture falls back to Normal instead of failing.
-      const step = choice ? { ...input, ...choice }
-        : { ...input, remembered: true, tier: last?.tier ?? 'default', ...(last?.account ? { account: last.account } : {}) };
+      // No account guess or extra catalog read. If strict lookup disconnects,
+      // capture can finish binding once prepare/stream recover the real descriptor.
+      // Hold the immutable local row, not an assumed account: a later click may
+      // replace it while authorization is pending, but applies only to the next step.
+      const step = { ...input, atEntry: read(sessionId)?.choices };
       steps.set(sessionId, step);
       let descriptor;
       try { descriptor = await modelFor(input.provider, input.model, signal); }
@@ -161,28 +200,30 @@ export function createSpeedSelections({ read, write, readLast = () => undefined,
         throw error;
       }
       if (!descriptor) fail('UNKNOWN_MODEL');
-      const speed = modelSpeed(descriptor);
-      const tier = step.account === descriptor.speedAccount && speed.tiers.length > 1 ? canonicalTier(speed, step.tier) : 'default';
-      if (tier === undefined && !step.remembered) fail('UNSUPPORTED_SPEED');
+      const choice = await choiceAtStep(step, descriptor, signal);
       signal?.throwIfAborted();
-      if (steps.get(sessionId) === step) step.tier = tier ?? 'default';
+      snapshot(step, choice, modelSpeed(descriptor));
     },
     endSession(sessionId) { steps.delete(sessionId); },
     capture(options, model) {
       const { sessionId, provider } = options;
       if (!sessionId || options.conversation !== true) return undefined;
       const speed = modelSpeed(model);
-      if (speed.tiers.length < 2) return undefined; // No capability means an untouched default request.
       const step = steps.get(sessionId);
-      const matches = step?.provider === provider && step.model === model.id;
-      const tier = !matches ? selected({ sessionId, provider, model: model.id }, model, speed)
-        : step.account === model.speedAccount ? step.tier ?? 'default' : 'default';
-      // A step already owns a canonical id; aliases may only resolve unsnapshotted choices.
-      const canonical = !matches ? canonicalTier(speed, tier)
-        : speed.tiers.find(choice => choice.id === tier)?.id ?? (step.remembered ? 'default' : undefined);
-      if (canonical === undefined) fail('UNSUPPORTED_SPEED');
-      // Both capability adapters describe request tiers, never replacement models.
-      return canonical;
+      const input = { sessionId, provider, model: model.id };
+      if (step?.provider === provider && step.model === input.model) {
+        if (step.tier !== undefined) return forRequest(step, model, speed);
+        // Only a classified disconnect left this step unbound. Concurrent retries
+        // share its first recovered bind, but each still validates its own account.
+        step.recovery ??= Promise.resolve(choiceAtStep(step, model, options.signal))
+          .then(choice => snapshot(step, choice, speed)).finally(() => { delete step.recovery; });
+        return step.recovery.then(() => forRequest(step, model, speed));
+      }
+      if (speed.tiers.length < 2) return undefined;
+      // No matching accepted step: keep the existing non-mutating caller contract.
+      const choice = choiceFor(input, model.speedAccount);
+      if (!choice) return remembered(input, model.speedAccount, speed);
+      return selectedTier(choice, speed) ?? fail('UNSUPPORTED_SPEED');
     },
   };
 }
@@ -190,13 +231,13 @@ export function createSpeedSelections({ read, write, readLast = () => undefined,
 // onPayload survives pi-ai streamSimple; serviceTier alone is dropped by 1.3.0.
 // The callback is request-local and preserves any pre-existing payload hook.
 export function withSpeedPayload(options, tier, authorize) {
-  if (tier === undefined) return options;
   return { ...options, onPayload: async (payload, model) => {
     const next = await options?.onPayload?.(payload, model) ?? payload;
+    await authorize(); // All requests, including Normal and auxiliary calls, must still be authorized.
+    if (tier === undefined) return next;
     // Codex treats explicit `default` as a client sentinel: standard requests
     // omit the wire field (official openai_models.rs/config_types.rs contract).
     if (tier === 'default') { const { service_tier, ...standard } = next; return standard; }
-    await authorize(); // Positive consent must still match the finalized OAuth request and live catalog.
     return { ...next, service_tier: tier };
   } };
 }

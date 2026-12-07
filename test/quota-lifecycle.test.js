@@ -15,7 +15,7 @@ function fixture({ suspendQuota = false } = {}) {
   const accountModels = new Map(), accountQuotas = new Map();
   let denyQuota = false;
   const catalog = ['openai-codex', 'kimi-coding', 'xai'].map(id => {
-    const models = createAccountModels({ readIdentity: async () => records.get(keyFor(id))?.payload?.access,
+    const models = createAccountModels({ identityForGrant: grant => grant?.access, readIdentity: async () => records.get(keyFor(id))?.payload?.access,
       loadModels: async () => [{ id: `${id}-model`, name: `${id} model` }] });
     accountModels.set(id, models);
     const source = accountQuotaSources.get(id);
@@ -66,6 +66,73 @@ test('status and explicit HTTP quota refresh share metadata without hiding model
   } finally { f.api.dispose(); }
 });
 
+test('full status never pairs a replacement grant with quota windows from the preceding grant', async () => {
+  const id = 'kimi-coding', record = access => ({ kind: 'grant', payload: { type: 'oauth', access, expires: 1 } });
+  let current = record('synthetic-A'), reads = 0;
+  const quota = createAccountQuota(accountQuotaSources.get(id)({
+    readCredential: async () => current.payload,
+    getAuth: async () => ({ source: 'OAuth', auth: { apiKey: current.payload.access } }),
+    fetchCatalog: async () => Response.json({ usages: { limit_5h: { used_ratio: current.payload.access === 'synthetic-A' ? 0.25 : 0.8 } } }),
+  }));
+  const api = createSubscriptions({ catalog: [{ id, auth: { oauth: {} } }], keyFor: id => id, llm: {},
+    accountQuotas: new Map([[id, quota]]), authorization: { describe: () => ({ methods: [] }) },
+    credentials: { readRecord: async () => {
+      if (!reads++ || quota.status().windows.length === 0) return current;
+      current = record('synthetic-B'); return current; // external writer just after A's quota was validated
+    } },
+  });
+  try {
+    const provider = (await api.status()).providers.find(p => p.id === id);
+    assert.equal(provider.configured, true); assert.deepEqual(provider.quota.windows, []);
+    const next = (await api.status()).providers.find(p => p.id === id);
+    assert.equal(next.viewScope, provider.viewScope); assert.equal(next.quota.windows[0].usedPercent, 80);
+  } finally { api.dispose(); }
+});
+
+test('a sidebar quota response cannot publish the previous grant after its metadata read', async () => {
+  const id = 'kimi-coding';
+  let grant = { type: 'oauth', access: 'SYNTHETIC-A', expires: 1 };
+  const quota = createAccountQuota(accountQuotaSources.get(id)({ readCredential: async () => grant,
+    getAuth: async () => ({ source: 'OAuth', auth: { apiKey: grant.access } }),
+    fetchCatalog: async () => Response.json({ usages: { limit_5h: { used_ratio: grant.access.endsWith('A') ? 0.25 : 0.8 } } }),
+  }));
+  const wrapped = { ...quota, async ensure(options) {
+    await quota.ensure(options);
+    grant = { ...grant, access: 'SYNTHETIC-B' }; // another local writer after the upstream result
+  } };
+  const api = createSubscriptions({ catalog: [{ id, auth: { oauth: {} } }], keyFor: id => id, llm: {}, authorization: {},
+    accountQuotas: new Map([[id, wrapped]]), credentials: { readRecord: async () => ({ kind: 'grant', payload: grant }) } });
+  try {
+    assert.deepEqual((await api.quotaState(id)).quota.windows, []);
+    assert.equal((await api.quotaState(id)).quota.windows[0].usedPercent, 80);
+  } finally { api.dispose(); }
+});
+
+test('a slow final credential read cannot attach newer model descriptors to an older panel scope', async () => {
+  const id = 'kimi-coding', record = access => ({ kind: 'grant', payload: { type: 'oauth', access, expires: 1 } });
+  const first = record('synthetic-A'); let current = first, replace = false;
+  const models = createAccountModels({ identityForGrant: grant => grant?.access, readIdentity: async () => current.payload.access,
+    loadModels: async () => [{ id: current.payload.access, name: 'Account catalog' }] });
+  const api = createSubscriptions({ catalog: [{ id, auth: { oauth: {} }, getModels: models.getModels }],
+    keyFor: id => id, llm: {}, authorization: { describe: () => ({ methods: [] }) }, accountModels: new Map([[id, models]]),
+    credentials: { readRecord: async () => {
+      const captured = current;
+      if (replace && models.status().state === 'ready') {
+        replace = false; current = record('synthetic-B'); await models.ensure();
+      }
+      return captured;
+    } },
+  });
+  try {
+    const scope = (await api.panelStatus()).providers[1].viewScope;
+    models.clear(); replace = true;
+    const staleRead = (await api.panelStatus()).providers[1];
+    assert.equal(staleRead.viewScope, scope); assert.deepEqual(staleRead.models, []);
+    const next = (await api.panelStatus()).providers[1];
+    assert.notEqual(next.viewScope, scope); assert.deepEqual(next.models.map(m => m.id), ['synthetic-B']);
+  } finally { api.dispose(); }
+});
+
 // small/spec — the composer badge needs one provider's quota, not the whole catalog.
 test('narrow quota state returns only provider, connectivity and quota without inference', async () => {
   const f = fixture();
@@ -100,7 +167,7 @@ test('login, logout, missing OAuth and dispose invalidate only the owning quota'
     assert.equal((await f.api.status()).providers[0].attempt.state, 'authorized');
     assert.equal(f.accountQuotas.get('openai-codex').status().state, 'partial');
     assert.deepEqual(f.accountQuotas.get('kimi-coding').status(), oldKimi);
-    await f.api.logout('openai-codex');
+    await f.api.logout('openai-codex', (await f.api.panelStatus()).providers[0].viewScope);
     assert.deepEqual(f.accountQuotas.get('openai-codex').status().windows, []);
     assert.equal((await f.api.status()).providers[0].configured, false);
     f.records.set('llm-pi-ai/kimi-coding', { kind: 'api-key', key: 'PAID-SECRET' });
@@ -247,6 +314,7 @@ test('a cancelled narrow reader leaves the shared quota flight to the other read
   const started = Promise.withResolvers(), release = Promise.withResolvers();
   let upstream = 0;
   const quota = createAccountQuota({
+    identityForGrant: grant => grant?.access === 'SECRET' ? 'IDENTITY' : undefined,
     readIdentity: async () => 'IDENTITY', resolveIdentity: async () => 'IDENTITY',
     loadModels: async () => { upstream++; started.resolve(); return release.promise; },
   });
@@ -276,7 +344,7 @@ test('narrow status reads the credential again after the model barrier', async (
   const record = { kind: 'grant', payload: { type: 'oauth', access: 'SECRET', expires: 1 } };
   const records = new Map([['kimi-coding', record]]);
   const models = { ensure: async () => { started.resolve(); await release.promise; }, clear() {},
-    status: () => ({ source: 'account', state: 'unloaded', error: null, updatedAt: null }) };
+    snapshotFor: () => ({ source: 'account', state: 'unloaded', error: null, updatedAt: null, models: [] }) };
   const api = createSubscriptions({
     credentials: { readRecord: async key => records.get(key) },
     authorization: { describe: () => ({ methods: [] }) }, keyFor: id => id, llm: {}, catalog: [{ id: 'kimi-coding', auth: { oauth: {} }, getModels: () => [] }],

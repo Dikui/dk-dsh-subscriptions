@@ -83,21 +83,16 @@ function opencodeQuota(payload) {
   return { windows, partial };
 }
 
-const opencodeIdentity = key => createHash('sha256').update(`dk-dsh-subscriptions:opencode-go-quota:${key}`).digest('hex');
+const opencodeIdentity = key => typeof key === 'string' && key.length > 0
+  ? createHash('sha256').update(`dk-dsh-subscriptions:opencode-go-quota:${key}`).digest('hex') : undefined;
 
 // The API key is both the credential and the account identity. Hash it before
 // it reaches the shared metadata cache; raw keys never enter status or errors.
 export function opencodeGoQuotaSource({ readKey, fetchCatalog }) {
   return {
-    scope: 'account',
-    async readIdentity(signal) {
-      const key = await readKey(signal);
-      return typeof key === 'string' && key ? opencodeIdentity(key) : undefined;
-    },
-    async resolveIdentity(signal) {
-      const key = await readKey(signal);
-      return typeof key === 'string' && key ? opencodeIdentity(key) : undefined;
-    },
+    scope: 'account', identityForGrant: opencodeIdentity,
+    async readIdentity(signal) { return opencodeIdentity(await readKey(signal)); },
+    async resolveIdentity(signal) { return opencodeIdentity(await readKey(signal)); },
     async loadModels({ identity, signal }) {
       const key = await readKey(signal);
       if (typeof key !== 'string' || !key) fail('MISSING_CREDENTIAL');

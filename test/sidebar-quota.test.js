@@ -97,6 +97,36 @@ test('hovering the gauge lists every connected account with remaining quota and 
   } finally { panel.dispose(); }
 });
 
+test('reopening shows no old account percentages while the new narrow read is pending', async () => {
+  const f = fixture(), previous = Promise.withResolvers(), next = Promise.withResolvers();
+  let phase = 'ready';
+  const panel = await panelHarness({ quota: true, fetch: async (path, options) => {
+    const which = phase, response = await f.fetch(path, options);
+    if (which === 'previous' && JSON.parse(options.body).action === 'quota-state') await previous.promise;
+    if (which === 'next') await next.promise;
+    return response;
+  } });
+  try {
+    trigger(panel).props.onClick(); await panel.flush();
+    assert.match(panel.text(dialog(panel)), /40% remaining/);
+    phase = 'previous';
+    const pending = panel.button('Refresh quota · no inference request', null).props.onClick();
+    await panel.flush();
+    trigger(panel).props.onClick(); await panel.flush();
+    f.quotas['openai-codex'] = ready([window('limit_5h', 99, '2026-11-11T02:00:00Z', 18000)]);
+    phase = 'next'; trigger(panel).props.onMouseEnter(); await panel.flush();
+    const loading = () => {
+      assert.match(panel.text(dialog(panel)), /Loading quota/);
+      assert.doesNotMatch(label(panel) + panel.text(dialog(panel)), /\d%/);
+      assert.equal(panel.nodes(dialog(panel)).some(node => node.props.role === 'progressbar'), false);
+    };
+    loading();
+    previous.resolve(); await panel.flush(); loading();
+    next.resolve(); await pending; await panel.flush();
+    assert.match(panel.text(dialog(panel)), /1% remaining/);
+  } finally { previous.resolve(); next.resolve(); panel.dispose(); }
+});
+
 test('OpenCode Go appears only when its quota source is configured', async () => {
   const f = fixture({ opencodeQuota: true });
   const panel = await panelHarness({ ...f, quota: true });
@@ -174,7 +204,9 @@ test('a transient quota failure still allows an immediate retry', async () => {
     trigger(panel).props.onClick(); await panel.flush();
     const button = () => panel.nodes(dialog(panel)).find(node => node.type === 'button' && panel.text(node).startsWith('Refresh quota'));
     button().props.onClick(); await panel.flush();
-    assert.ok(panel.text(dialog(panel)).includes('Could not fetch quota'), panel.text(dialog(panel)));
+    const hidden = panel.text(dialog(panel));
+    assert.doesNotMatch(hidden, /OpenAI · ChatGPT|Could not fetch quota/);
+    assert.match(hidden, /Kimi Code/);
     button().props.onClick(); await panel.flush();
     const actions = f.calls.filter(call => call.provider === 'openai-codex').map(call => call.action);
     assert.equal(actions.filter(action => action === 'quota').length, 2, 'the failed force and the retry each asked the vendor');
@@ -184,14 +216,36 @@ test('a transient quota failure still allows an immediate retry', async () => {
   } finally { panel.dispose(); }
 });
 
-test('failures read as unavailable and the popover says so instead of a percentage', async () => {
+test('when quota reads fail, the gauge shows a neutral empty state and still allows refresh', async () => {
   const f = fixture({ fail: true });
   const panel = await panelHarness({ ...f, quota: true, language: 'zh' });
   try {
-    assert.ok(label(panel).includes('不可用'), label(panel));
+    assert.match(label(panel), /不可用/);
     trigger(panel).props.onClick(); await panel.flush();
     const text = panel.text(dialog(panel));
-    assert.ok(text.includes('OpenAI · ChatGPT') && text.includes('请求未完成'), text);
+    assert.match(text, /暂无可显示的额度/);
+    assert.doesNotMatch(text, /OpenAI · ChatGPT|Kimi Code|请求未完成|\d%/);
+    const refresh = panel.nodes(dialog(panel)).find(node => node.type === 'button');
+    assert.equal(refresh.props.disabled, false);
+  } finally { panel.dispose(); }
+});
+
+// Regression: the screenshot showed a connected Kimi account with an invalid quota response.
+test('an invalid quota snapshot stays hidden but can be refreshed as the only connected account', async () => {
+  const f = fixture();
+  f.quotas['openai-codex'] = unloaded;
+  f.quotas['kimi-coding'] = { ...accountUnloaded, state: 'error', error: 'QUOTA_INVALID' };
+  const panel = await panelHarness({ ...f, quota: true });
+  try {
+    trigger(panel).props.onClick(); await panel.flush();
+    assert.match(panel.text(dialog(panel)), /No quota to display/);
+    assert.doesNotMatch(panel.text(dialog(panel)), /Kimi Code|metadata/);
+    const refresh = panel.nodes(dialog(panel)).find(node => node.type === 'button');
+    assert.equal(refresh.props.disabled, false);
+    f.quotas['kimi-coding'] = kimi;
+    await refresh.props.onClick(); await panel.flush();
+    assert.ok(f.calls.some(call => call.provider === 'kimi-coding' && call.action === 'quota'));
+    assert.match(panel.text(dialog(panel)), /Kimi Code/);
   } finally { panel.dispose(); }
 });
 

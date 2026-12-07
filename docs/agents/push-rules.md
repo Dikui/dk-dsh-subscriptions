@@ -37,4 +37,7 @@ test/catalog-runtime.test.js ^[[:space:]]*return \{ access_token: accessFor\(id,
 # 已核实的额度与目录轮换测试：仅这两行的内存变量引用和模拟响应。
 test/sidebar-refresh.test.js ^[[:space:]]*getAuth: async \(\) => \(\{ source: 'OAuth', auth: \{ apiKey: records[.]get\(keyFor\(id\)\)[?][.]payload[?][.]access \} \}\),$
 test/catalog-runtime.test.js ^[[:space:]]*[.]reply\(200, \{ access_token: rotated, refresh_token: 'SYNTHETIC-ROTATED-REFRESH-kimi-coding', expires_in: 3600 \},$
+# 额度生命周期测试只读取各自的内存模拟凭证。
+test/quota-lifecycle.test.js ^[[:space:]]*getAuth: async \(\) => \(\{ source: 'OAuth', auth: \{ apiKey: current[.]payload[.]access \} \}\),$
+test/quota-lifecycle.test.js ^[[:space:]]*getAuth: async \(\) => \(\{ source: 'OAuth', auth: \{ apiKey: grant[.]access \} \}\),$
 ```

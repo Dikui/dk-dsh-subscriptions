@@ -16,7 +16,7 @@ function loadClient() {
   const sandbox = { window: { __ModuleLoader__: { load(value) { declaration = value; } } }, URL, __test: {} };
   // Observe private pure helpers in the test VM only; the distributed factory
   // has no debug globals, no test exports and no extra runtime dependencies.
-  const marker = "    return {\n      inject: ['slots', 'locale'],";
+  const marker = '    return {\n      inject: ';
   assert.equal(source.split(marker).length, 2);
   vm.runInNewContext(source.replace(marker, "    Object.assign(__test, { trustedLink, validStatus, messages });\n" + marker), sandbox);
   const plugin = declaration.factory(name => { assert.equal(name, 'react'); return { createElement() {} }; });
@@ -33,7 +33,8 @@ test('client module registers its official Models and sidebar slots and disposes
     slots: { inject(name, fn) { assert.ok(['settings.models.footer', 'sidebar.footer.action'].includes(name)); fn(); },
       register(options, component) { slots.push(options); assert.equal(typeof component, 'function'); } },
   });
-  assert.equal(slots.find(options => options.name === 'settings.models.footer')?.id, 'dk-dsh-subscriptions-accounts');
+  assert.deepEqual(slots.filter(options => options.name === 'settings.models.footer').sort((a, b) => a.order - b.order).map(options => options.id),
+    ['dk-dsh-subscriptions-settings-quota', 'dk-dsh-subscriptions-accounts']);
   assert.equal(dictionaries.size, 2); cleanup.forEach(fn => fn()); assert.equal(dictionaries.size, 0);
 });
 test('package, bundle and host use the client module name', () => {
@@ -96,6 +97,19 @@ test('client validates malformed endpoint data', () => {
     state.vendorTools = vendorTools;
     assert.equal(h.validStatus(state), false);
   }
+});
+
+// small/regression — account-bound panel actions require a usable scope from status.
+test('a configured account without a view scope is not an actionable panel snapshot', () => {
+  const { helpers: h } = loadClient();
+  const state = initialStatus(), account = state.providers[1];
+  Object.assign(account, { configured: true, credentialKind: 'grant' });
+  for (const value of [undefined, null, false, '', '   ']) {
+    account.viewScope = value;
+    assert.equal(h.validStatus(state), false);
+  }
+  account.viewScope = 'synthetic-kimi-view';
+  assert.ok(h.validStatus(state));
 });
 
 // small/spec — automatic remote catalogs task; all vendors must reject legacy local lists.

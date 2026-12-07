@@ -9,16 +9,15 @@ export async function createSpeedHost(ctx, { adapterUrl, modelFor, displayModelF
   const require = createRequire(adapterUrl);
   const { defineDomain, domainTable } = await import(require.resolve('@deepseek-ai/dsh-storage-domain'));
   const { z } = await import(require.resolve('zod'));
-  const choice = z.object({ provider: z.string().max(200), model: z.string().max(200), tier: z.string().max(64), account: z.string().max(64).optional() }).strict();
-  const domain = await ctx.storageDomain.open(defineDomain({ name: 'dk_subscription_speed', version: 1, layout: 'per-record',
-    tables: { sessions: domainTable(z.object({ sessionId: z.string().max(200), choices: z.array(choice).max(1000) }).strict()) },
+  const recentChoice = z.object({ provider: z.string().max(200), model: z.string().max(200), tier: z.string().max(64), account: z.string().max(64).optional() }).strict();
+  const sessionChoice = recentChoice.extend({ inherited: z.literal(true).optional() });
+  const domain = await ctx.storageDomain.open(defineDomain({ name: 'dk_subscription_speed', version: 2, compatibleVersions: [1], layout: 'per-record',
+    tables: { sessions: domainTable(z.object({ sessionId: z.string().max(200), choices: z.array(sessionChoice).max(1000) }).strict()), recent: domainTable(recentChoice) },
   }));
   ctx.effect(() => () => domain.close());
-  const table = domain.table('sessions');
+  const table = domain.table('sessions'), recent = domain.table('recent');
   const key = id => createHash('sha256').update(id).digest('hex');
-  // Remembered tier lives in the same table under a reserved id, so the domain
-  // schema stays v1 and per-session records keep their exact shape.
-  const lastId = provider => `dk-dsh-subscriptions:speed-last:${provider}`;
+  const lastKey = (provider, model, account) => key(JSON.stringify([provider, model, account]));
   // Process-local, tuple-specific view token; never expose the durable consent key.
   const viewKey = randomBytes(32);
   const selections = createSpeedSelections({
@@ -26,10 +25,16 @@ export async function createSpeedHost(ctx, { adapterUrl, modelFor, displayModelF
       .update(JSON.stringify([sessionId, provider, model, account])).digest('base64url'),
     read(id) { const value = table.get(key(id)); return value?.sessionId === id ? value : undefined; },
     write: (id, value) => table.put(key(id), { sessionId: id, ...value }),
-    readLast(provider) { return table.get(key(lastId(provider)))?.choices?.[0]; },
-    writeLast: (provider, value) => table.put(key(lastId(provider)), {
-      sessionId: lastId(provider), choices: [{ provider, ...value }],
-    }),
+    readLast(provider, model, account) {
+      const saved = recent.get(lastKey(provider, model, account));
+      if (saved) return saved;
+      // v1 stored just one latest tuple per provider. Leave it untouched when
+      // writing a different tuple; an explicit v2 Normal still supersedes it.
+      const legacyId = `dk-dsh-subscriptions:speed-last:${provider}`;
+      const legacy = table.get(key(legacyId));
+      return legacy?.sessionId === legacyId && legacy.choices[0]?.provider === provider ? legacy.choices[0] : undefined;
+    },
+    writeLast: (provider, value) => recent.put(lastKey(provider, value.model, value.account), { provider, ...value }),
     sessionExists: id => !!ctx.agents.get(id), modelFor, displayModelFor,
     validateSelection: input => route(input),
   });

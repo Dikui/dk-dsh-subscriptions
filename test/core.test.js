@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createHttpHandler, createSubscriptions, oauthRecord, safeError, subscriptionBindings } from '../core.js';
+import { createHttpHandler, createSubscriptions, oauthRecord, safeError, subscriptionBindings, SubscriptionError } from '../core.js';
 
 const keyFor = id => `llm-pi-ai/${id}`;
 const grant = () => ({ kind: 'grant', payload: { type: 'oauth', access: 'DO-NOT-EXPOSE', refresh: 'REFRESH-SECRET', expires: Date.now() + 3600000 } });
@@ -21,12 +21,13 @@ function fixture(begin) {
   const llm = { async *stream(args) { calls.push(args); yield { type: 'text-delta', text: '2' }; yield { type: 'finish', reason: { kind: 'stop' } }; } };
   // The service receives already-registered catalogs; this fake replaces remote HTTP.
   const accountModels = new Map(catalog.map(provider => [provider.id, {
-    async ensure() {}, clear() {}, status: () => ({ source: 'account', state: 'ready', error: null, updatedAt: 1 }),
+    async ensure() {}, clear() {}, snapshotFor: grant => ({ source: 'account', state: grant ? 'ready' : 'unloaded', error: null, updatedAt: 1, models: grant ? provider.getModels() : [] }),
   }]));
   const api = createSubscriptions({ authorization, credentials, llm, catalog, keyFor, accountModels });
   return { api, records, credentials, authorization, calls };
 }
 const turn = () => new Promise(resolve => setImmediate(resolve));
+const panelScope = async (api, id) => (await api.panelStatus()).providers.find(p => p.id === id).viewScope;
 
 // small/regression — account discovery must feed status, routes and test validation.
 test('account model discovery is shared instead of advertising the static baseline', async () => {
@@ -36,7 +37,7 @@ test('account model discovery is shared instead of advertising the static baseli
   const accountModels = {
     async ensure() { models = [{ ...models[0], id: 'server-only-model', name: 'Account Model' }]; },
     getModels: () => models,
-    status: () => ({ source: 'account', state: 'ready', error: null, updatedAt: 1 }),
+    snapshotFor: grant => ({ source: 'account', state: grant ? 'ready' : 'unloaded', error: null, updatedAt: 1, models: grant ? models : [] }),
     clear() { models = []; },
   };
   const api = createSubscriptions({ authorization: f.authorization, credentials: f.credentials, keyFor,
@@ -48,8 +49,8 @@ test('account model discovery is shared instead of advertising the static baseli
   assert.equal(state.providers[0].modelCatalog.source, 'account');
   const bindings = subscriptionBindings(f.credentials, remoteCatalog, keyFor);
   assert.equal(bindings.profiles().get('subscription-openai-codex').piProvider.getModels()[0].id, 'server-only-model');
-  await assert.rejects(api.test('openai-codex', 'model-1'), { code: 'UNKNOWN_MODEL' });
-  await api.test('openai-codex', 'server-only-model');
+  await assert.rejects(api.test('openai-codex', 'model-1', state.providers[0].viewScope), { code: 'UNKNOWN_MODEL' });
+  await api.test('openai-codex', 'server-only-model', state.providers[0].viewScope);
   assert.equal(f.calls[0].model, 'server-only-model');
   api.dispose();
 });
@@ -71,6 +72,22 @@ test('account metadata refresh is available without sending an inference request
   api.dispose();
 });
 
+test('unload during the initial credential read prevents settings from restarting model discovery', async t => {
+  for (const action of ['refresh', 'status']) await t.test(action, async () => {
+    const f = fixture(), started = Promise.withResolvers(), release = Promise.withResolvers();
+    let loadsAfterDispose = 0;
+    const api = createSubscriptions({ credentials: { readRecord: async () => { started.resolve(); return release.promise; } },
+      authorization: f.authorization, keyFor, catalog: [catalog[0]], llm: {}, accountModels: new Map([[catalog[0].id, {
+        ensure: async () => { loadsAfterDispose++; }, clear() {}, snapshotFor: () => ({ state: 'unloaded', models: [] }),
+      }]]) });
+    const pending = action === 'refresh' ? api.refreshModels(catalog[0].id) : api.panelStatus();
+    await started.promise; api.dispose(); release.resolve(grant());
+    if (action === 'refresh') await assert.rejects(pending, { code: 'UNAVAILABLE' });
+    else assert.deepEqual((await pending).providers[0].models, []);
+    assert.equal(loadsAfterDispose, 0);
+  });
+});
+
 // small/spec — registered sources use synthetic metadata and no inference transport.
 test('registered vendors share model refresh and clear only their own discovery state', async () => {
   const f = fixture();
@@ -85,7 +102,7 @@ test('registered vendors share model refresh and clear only their own discovery 
         models = [{ id: `${native.id}-${queried}`, name: `${native.id} account model`, provider: native.id }];
       },
       getModels: () => models,
-      status: () => ({ source: 'account', state: 'ready', error: null, updatedAt: 1 }),
+      snapshotFor: grant => ({ source: 'account', state: grant ? 'ready' : 'unloaded', error: null, updatedAt: 1, models: grant ? models : [] }),
       clear() { models = []; },
     });
     return { ...native, getModels: () => models };
@@ -99,7 +116,7 @@ test('registered vendors share model refresh and clear only their own discovery 
     await api.refreshModels('kimi-coding');
     assert.equal(accountModels.get('kimi-coding').getModels()[0].id, 'kimi-coding-2');
     assert.equal(accountModels.get('openai-codex').getModels()[0].id, 'openai-codex-1');
-    await api.logout('kimi-coding');
+    await api.logout('kimi-coding', state.providers[1].viewScope);
     assert.deepEqual(accountModels.get('kimi-coding').getModels(), []);
     assert.equal(accountModels.get('openai-codex').getModels()[0].id, 'openai-codex-1');
   } finally { api.dispose(); }
@@ -157,7 +174,7 @@ test('refresh writes canonical grants and never resurrects logout on any route',
     f.records.set(key, grant());
     await b.auth.credentials.modify(route, async current => ({ ...current, access: 'ROTATED' }));
     assert.equal(f.records.get(key).payload.access, 'ROTATED');
-    await f.api.logout(id);
+    await f.api.logout(id, await panelScope(f.api, id));
     let called = false;
     assert.equal(await b.auth.credentials.modify(route, async () => { called = true; return grant().payload; }), undefined);
     assert.equal(called, false);
@@ -181,7 +198,7 @@ test('status marks a vendor without a remote source unavailable without exposing
   assert.deepEqual(grok.modelCatalog, { source: 'none', state: 'unavailable', error: 'MODEL_CATALOG_UNAVAILABLE', updatedAt: null });
   assert.deepEqual(grok.models, []);
   await assert.rejects(api.refreshModels('xai'), { code: 'MODEL_CATALOG_UNAVAILABLE' });
-  await assert.rejects(api.test('xai', 'model-1'), { code: 'MODEL_CATALOG_UNAVAILABLE' });
+  await assert.rejects(api.test('xai', 'model-1', grok.viewScope), { code: 'MODEL_CATALOG_UNAVAILABLE' });
   api.dispose();
   assert.equal(f.calls.length, 0);
   assert.doesNotMatch(JSON.stringify(state), /DO-NOT-EXPOSE|REFRESH-SECRET/);
@@ -279,51 +296,93 @@ test('official OAuth failures retain actionable categories without exposing toke
 test('test requires OAuth and exact synchronized model before dispatching each isolated route', async () => {
   const f = fixture();
   for (const { id } of catalog) {
-    await assert.rejects(f.api.test(id, 'model-1'), { code: 'MISSING_CREDENTIAL' });
+    await assert.rejects(f.api.test(id, 'model-1', await panelScope(f.api, id)), { code: 'ACCOUNT_CHANGED' });
     f.records.set(keyFor(id), grant());
-    await assert.rejects(f.api.test(id, 'guessed'), { code: 'UNKNOWN_MODEL' });
-    assert.deepEqual(await f.api.test(id, 'model-1'), { ok: true, model: 'model-1', text: '2' });
+    const scope = await panelScope(f.api, id);
+    await assert.rejects(f.api.test(id, 'guessed', scope), { code: 'UNKNOWN_MODEL' });
+    assert.deepEqual(await f.api.test(id, 'model-1', scope), { ok: true, model: 'model-1', text: '2' });
     assert.equal(f.calls.at(-1).provider, `subscription-${id}`);
     assert.equal(f.calls.at(-1).maxTokens, 256);
   }
 });
+test('HTTP logout and test reject absent, foreign or replaced panel scopes before acting', async () => {
+  const f = fixture(), handle = createHttpHandler(f.api), url = 'http://localhost/settings';
+  const post = async (action, viewScope) => (await handle(new Request(url, { method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-subscriptions-lite': '1' },
+    body: JSON.stringify({ action, provider: 'xai', model: 'model-1', viewScope }),
+  }))).json();
+  f.records.set(keyFor('xai'), grant()); f.records.set(keyFor('openai-codex'), grant());
+  const providers = (await (await handle(new Request(`${url}?quota=0`))).json()).providers;
+  const old = providers[2].viewScope;
+  assert.equal(typeof old, 'string'); assert.ok(old.length > 0);
+  assert.notEqual(old, providers[0].viewScope, 'a scope cannot be used for another route');
+  const replacement = grant(); replacement.payload.accountId = 'OTHER-ACCOUNT';
+  f.records.set(keyFor('xai'), replacement);
+  for (const action of ['test', 'logout']) for (const scope of [undefined, providers[0].viewScope, old]) {
+    assert.equal((await post(action, scope)).error, 'ACCOUNT_CHANGED');
+    assert.deepEqual(f.records.get(keyFor('xai')), replacement);
+    assert.equal(f.calls.length, 0);
+  }
+  const current = (await f.api.panelStatus()).providers[2].viewScope;
+  assert.deepEqual(await post('test', current), { ok: true, model: 'model-1', text: '2' });
+  assert.deepEqual(await post('logout', current), { ok: true });
+  f.api.dispose();
+});
+
+test('a paid test reports ACCOUNT_CHANGED if its catalog check fails after a grant replacement', async () => {
+  const f = fixture(), id = 'kimi-coding'; f.records.set(keyFor(id), grant());
+  let replace = false;
+  const models = { clear() {}, snapshotFor: () => ({ state: 'ready', models: catalog[1].getModels() }),
+    async ensure() { if (replace) { f.records.set(keyFor(id), { kind: 'api-key', key: 'PAID' }); throw new SubscriptionError('MISSING_CREDENTIAL'); } } };
+  const api = createSubscriptions({ authorization: f.authorization, credentials: f.credentials, keyFor, catalog,
+    llm: { stream: () => assert.fail('no inference after replacement') }, accountModels: new Map([[id, models]]) });
+  try {
+    const scope = await panelScope(api, id); replace = true;
+    await assert.rejects(api.test(id, 'model-1', scope), { code: 'ACCOUNT_CHANGED' });
+  } finally { api.dispose(); }
+});
+
 test('logout atomically clears shared OAuth; blocks unrelated API key or external login', async () => {
   const f = fixture();
-  f.records.set(keyFor('openai-codex'), grant()); await f.api.logout('openai-codex');
+  f.records.set(keyFor('openai-codex'), grant());
+  const scope = await panelScope(f.api, 'openai-codex');
+  await f.api.logout('openai-codex', scope);
   assert.deepEqual(f.records.get(keyFor('openai-codex')), { kind: 'grant', payload: { type: 'subscription-revoked' } });
   assert.equal((await f.api.status()).providers[0].configured, false);
-  await f.api.logout('openai-codex'); // Idempotent for our secret-free marker.
+  await assert.rejects(f.api.logout('openai-codex', scope), { code: 'ACCOUNT_CHANGED' });
   f.records.set(keyFor('openai-codex'), { kind: 'api-key', key: 'PAID' });
-  await assert.rejects(f.api.logout('openai-codex'), { code: 'NOT_SUBSCRIPTION_CREDENTIAL' });
+  await assert.rejects(f.api.logout('openai-codex', scope), { code: 'ACCOUNT_CHANGED' });
   assert.equal(f.records.size, 1);
   f.authorization.describe = () => ({ methods: [{ id: 'oauth' }], inFlight: true });
   assert.throws(() => f.api.login('openai-codex'), { code: 'ALREADY_IN_FLIGHT' });
-  await assert.rejects(f.api.logout('openai-codex'), { code: 'ALREADY_IN_FLIGHT' });
+  await assert.rejects(f.api.logout('openai-codex', scope), { code: 'ALREADY_IN_FLIGHT' });
 });
 test('logout reserves the provider while awaiting the shared writer lock', async () => {
   const f = fixture(); f.records.set(keyFor('openai-codex'), grant());
+  const scope = await panelScope(f.api, 'openai-codex');
   let release;
   const waiting = new Promise(resolve => { release = resolve; });
   const modify = f.credentials.modifyRecord;
   f.credentials.modifyRecord = async (...args) => { await waiting; return modify(...args); };
-  const logout = f.api.logout('openai-codex');
+  const logout = f.api.logout('openai-codex', scope);
   assert.throws(() => f.api.login('openai-codex'), { code: 'ALREADY_IN_FLIGHT' });
-  await assert.rejects(f.api.test('openai-codex', 'model-1'), { code: 'ALREADY_IN_FLIGHT' });
-  await assert.rejects(f.api.logout('openai-codex'), { code: 'ALREADY_IN_FLIGHT' });
+  await assert.rejects(f.api.test('openai-codex', 'model-1', scope), { code: 'ALREADY_IN_FLIGHT' });
+  await assert.rejects(f.api.logout('openai-codex', scope), { code: 'ALREADY_IN_FLIGHT' });
   release(); await logout;
   assert.equal((await f.api.status()).providers[0].attempt, null);
 });
 test('logout preserves a replacement API key written before acquiring the lock', async () => {
   const f = fixture(); f.records.set(keyFor('openai-codex'), grant());
+  const scope = await panelScope(f.api, 'openai-codex');
   let release;
   const waiting = new Promise(resolve => { release = resolve; });
   const modify = f.credentials.modifyRecord;
   f.credentials.modifyRecord = async (...args) => { await waiting; return modify(...args); };
-  const logout = f.api.logout('openai-codex');
+  const logout = f.api.logout('openai-codex', scope);
   const replacement = { kind: 'api-key', key: 'KEEP-THIS' };
   f.records.set(keyFor('openai-codex'), replacement);
   release();
-  await assert.rejects(logout, { code: 'NOT_SUBSCRIPTION_CREDENTIAL' });
+  await assert.rejects(logout, { code: 'ACCOUNT_CHANGED' });
   assert.deepEqual(f.records.get(keyFor('openai-codex')), replacement);
 });
 test('cancel never claims to remove a grant persisted by an upstream late commit', async () => {
@@ -334,7 +393,7 @@ test('cancel never claims to remove a grant persisted by an upstream late commit
   await f.api.cancel('openai-codex', attempt.id);
   f.records.set(keyFor('openai-codex'), grant()); // Model the documented upstream late write.
   assert.equal((await f.api.status()).providers[0].configured, true);
-  await f.api.logout('openai-codex');
+  await f.api.logout('openai-codex', await panelScope(f.api, 'openai-codex'));
   assert.equal((await f.api.status()).providers[0].configured, false);
 });
 test('HTTP rejects cross-origin/missing header/unknown actions; status is no-store', async () => {

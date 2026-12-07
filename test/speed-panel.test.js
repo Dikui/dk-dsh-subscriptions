@@ -44,7 +44,7 @@ test('Speed becomes selectable after an initially unresolved model loads', async
     pending.resolve(); await panel.flush();
     const select = panel.nodes().find(node => node.type === 'select');
     assert.ok(select, 'Speed remains available after the model directory resolves');
-    assert.deepEqual(select.props.children.map(node => panel.text(node)), ['Normal', 'Fast', 'Ultrafast']);
+    assert.deepEqual(select.props.children.map(node => node.props.value), ['default', 'priority', 'ultrafast']);
     assert.equal(select.props.value, 'default');
     assert.equal(select.props.disabled, false);
   } finally { pending.resolve(); panel.dispose(); }
@@ -69,6 +69,33 @@ test('selecting Fast or Ultrafast saves directly without a confirmation popup', 
   }
 });
 
+// small/regression — native option text is available before selection without relying on hover/title or a popup.
+test('non-default offers disclose cost before choosing in the native keyboard/touch menu', async () => {
+  for (const language of ['en', 'zh']) {
+    for (const [provider, model] of [['subscription-xai', 'grok-model'], ['subscription-openai-codex', 'tiered-model']]) {
+      const server = fixture(); server.setModel(provider, model);
+      const panel = await panelHarness({ ...server, language });
+      try {
+        const select = panel.nodes().find(node => node.type === 'select');
+        assert.equal(select.props.value, 'default');
+        const descriptionId = select.props['aria-describedby'];
+        assert.ok(descriptionId, 'the focused control describes costs before an arrow key can change the selection');
+        const hint = panel.nodes().find(node => node.props.id === descriptionId);
+        assert.match(panel.text(hint), language === 'en' ? /extra charges/i : /额外费用/);
+        for (const option of select.props.children.filter(option => option.props.value !== 'default')) {
+          assert.match(panel.text(option), language === 'en' ? /extra charges/i : /额外费用/);
+          if (provider === 'subscription-xai') {
+            assert.match(panel.text(option), /^Priority/);
+            assert.match(panel.text(option), language === 'en' ? /OAuth.*subscription-only billing.*unverified/i : /OAuth.*仅扣订阅额度.*未验证/);
+          }
+        }
+        assert.equal(panel.text(select.props.children[0]), language === 'en' ? 'Normal' : '正常');
+        assert.equal(server.calls.some(call => call.action === 'speed-select'), false);
+      } finally { panel.dispose(); }
+    }
+  }
+});
+
 // small/regression — reported missing Speed: default-only metadata must not remove the indicator.
 test('default-only models retain a visible speed indicator without offering invented tiers', async () => {
   for (const [provider, model] of [
@@ -84,6 +111,8 @@ test('default-only models retain a visible speed indicator without offering inve
         assert.equal(panel.text(panel.nodes().find(node => node.props.className === 'sl-speed-value')), language === 'en' ? 'Normal' : '正常');
         assert.equal(select.props.disabled, true);
         assert.equal(select.props.children.length, 1);
+        assert.equal(select.props['aria-describedby'], undefined, 'no cost warning when the model offers no paid tier');
+        assert.equal(panel.nodes().some(node => node.props.role === 'tooltip'), false);
         assert.equal(select.props.value, 'default');
         assert.equal(panel.nodes().some(node => node.props.className === 'sl-speed-chevron'), false);
         assert.equal(panel.nodes().some(node => node.type === 'label'), false);
@@ -201,19 +230,19 @@ test('a late save response cannot replace the newly selected model’s Speed', a
   } finally { pending.resolve(); panel.dispose(); }
 });
 
-// small/spec — user clarification: the host's resolved capability, not a client vendor list, owns the control.
-test('the toolbar uses resolved Speed tiers for both model and request capability sources', async () => {
+// Only our routes have a Speed endpoint; offered tiers on those routes still come from the host.
+test('the toolbar uses resolved tiers for owned routes and ignores other subscription plugins', async () => {
   const server = fixture(), panel = await panelHarness(server);
   try {
     server.setModel('subscription-xai', 'grok-model'); await panel.rerender();
     let select = panel.nodes().find(node => node.type === 'select');
-    assert.deepEqual(select.props.children.map(node => panel.text(node)), ['Normal', 'Priority']);
+    assert.deepEqual(select.props.children.map(node => node.props.value), ['default', 'priority']);
     await select.props.onChange({ target: { value: 'priority' } }); await panel.flush();
     assert.equal(panel.nodes().find(node => node.type === 'select').props.value, 'priority');
+    const count = server.calls.length;
     server.setModel('subscription-another-vendor', 'tiered-model'); await panel.rerender();
-    select = panel.nodes().find(node => node.type === 'select');
-    assert.ok(select, 'a host-advertised model capability needs no additional client vendor entry');
-    assert.deepEqual(select.props.children.map(node => node.props.value), ['default', 'priority', 'ultrafast']);
+    assert.ok(panel.tree === null, 'other plugins can own subscription-prefixed routes');
+    assert.equal(server.calls.length, count, 'do not send foreign routes to our speed endpoint');
     server.setModel('subscription-kimi-coding', 'kimi-for-coding'); await panel.rerender();
     select = panel.nodes().find(node => node.type === 'select');
     assert.equal(select.props.value, 'default');

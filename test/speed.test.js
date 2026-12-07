@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { SubscriptionError } from '../core.js';
 import { accountModelSources } from '../model-sources.js';
 import { createAccountModels } from '../models.js';
 import { createSpeedSelections, modelSpeed } from '../speed.js';
@@ -246,6 +247,22 @@ test('a queued click cannot be rebound to a replacement account at write time', 
   assert.equal(written.length, 1);
 });
 
+test('an in-flight first binding cannot overwrite an explicit click in the same session', async () => {
+  const model = { provider: 'subscription-xai', api: 'openai-responses', type: 'chat', id: 'model' };
+  const records = new Map(), entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let writes = 0;
+  const speeds = createSpeedSelections({ read: id => records.get(id), write: async (id, value) => {
+    if (++writes === 1) { entered.resolve(); await release.promise; }
+    records.set(id, value);
+  }, modelFor: async () => model, sessionExists: () => true });
+  const input = { sessionId: 'a', provider: model.provider, model: model.id };
+  const first = speeds.state(input); await entered.promise;
+  const click = speeds.select({ ...input, tier: 'priority', confirmed: true });
+  await new Promise(resolve => setImmediate(resolve)); release.resolve();
+  await Promise.all([first, click]);
+  assert.equal((await speeds.state(input)).selected, 'priority');
+});
+
 test('a model switch during metadata lookup rejects the obsolete speed save', async () => {
   const model = await discover({ service_tiers: [{ id: 'priority', name: 'Fast' }] });
   let changed = false, written = false;
@@ -274,6 +291,47 @@ test('a Speed change waits for the next step and never affects another session o
   assert.equal(speeds.capture(input, model), undefined, 'auxiliary requests do not inherit conversation Speed');
 });
 
+test('a click during strict pre-step lookup applies to the next step, including after catalog recovery', async () => {
+  for (const disconnected of [false, true]) {
+    const model = { provider: 'subscription-xai', api: 'openai-responses', type: 'chat', id: 'chat', speedAccount: 'a' };
+    const input = { sessionId: 'session', provider: model.provider, model: model.id };
+    const gate = Promise.withResolvers(); let saved;
+    const speeds = createSpeedSelections({ read: () => saved, write: async (_, value) => { saved = value; },
+      modelFor: () => gate.promise, displayModelFor: async () => model, sessionExists: () => true });
+    await speeds.state(input); // Session is already bound to Normal.
+    const step = speeds.beginStep(input.sessionId, input);
+    await speeds.select({ ...input, tier: 'priority', confirmed: true });
+    if (disconnected) gate.reject(new SubscriptionError('MODEL_CATALOG_NETWORK')); else gate.resolve(model);
+    await step;
+    assert.equal(await speeds.capture({ ...input, conversation: true }, model), 'default');
+    assert.equal((await speeds.state(input)).selected, 'priority');
+  }
+});
+
+// A disconnected pre-step must not guess an account or launch another lookup.
+// The first recovered, authorized descriptor binds the session AND its current retry.
+test('cold catalog recovery binds only the real account, once, without changing retry strategy', async () => {
+  const model = { provider: 'subscription-xai', api: 'openai-responses', type: 'chat', id: 'chat', speedAccount: 'b' };
+  const records = new Map(), recent = new Map([['b', { model: 'chat', account: 'b', tier: 'priority' }]]);
+  let lookups = 0;
+  const speeds = createSpeedSelections({ read: id => records.get(id), write: async (id, value) => records.set(id, value),
+    readLast: (_provider, _model, account) => recent.get(account), writeLast: async (_, value) => recent.set(value.account, value),
+    modelFor: async () => { ++lookups; throw new SubscriptionError('MODEL_CATALOG_NETWORK'); },
+    displayModelFor: async () => model, sessionExists: () => true });
+  const input = { sessionId: 'session-a', provider: model.provider, model: model.id };
+  const request = { ...input, conversation: true };
+  await speeds.beginStep(input.sessionId, input);
+  assert.equal(records.size, 0); assert.equal(lookups, 1);
+  assert.equal(speeds.capture(input, model), undefined, 'tools do not bind sessions');
+  assert.equal(await speeds.capture(request, model), 'priority');
+  await speeds.select({ ...input, sessionId: 'session-b', tier: 'default' });
+  assert.equal((await speeds.state(input)).selected, 'priority', 'recovered session preference must be durable');
+  await speeds.select({ ...input, tier: 'default' });
+  assert.equal(await speeds.capture(request, model), 'priority', 'retries keep their recovered tier');
+  assert.equal(await speeds.capture(request, { ...model, speedAccount: 'c' }), 'default');
+  assert.equal(lookups, 1);
+});
+
 // small/spec — user request: new sessions remember the last Speed for that model.
 test('the last Speed chosen for a model is inherited by new sessions', async () => {
   const model = await discover({ service_tiers: [{ id: 'priority', name: 'Fast' }] });
@@ -292,6 +350,32 @@ test('the last Speed chosen for a model is inherited by new sessions', async () 
   await speeds.select({ ...input, sessionId: 'session-b', tier: 'default' });
   assert.equal((await speeds.state({ ...input, sessionId: 'session-c' })).selected, 'default', 'Normal overrides the memory');
 });
+
+// small/regression — first observing or using a session binds its own Speed (memory replaces the sidecar).
+for (const firstUse of ['state', 'beginStep']) {
+  test(`first ${firstUse} fixes the session Speed across other clicks and host reload`, async () => {
+    const model = { provider: 'subscription-another-vendor', id: 'chat', speedAccount: 'alice',
+      speed: { tiers: [{ id: 'priority', name: 'Priority' }] } };
+    const records = new Map(), last = new Map();
+    const mount = () => createSpeedSelections({ read: id => records.get(id), write: async (id, value) => records.set(id, value),
+      readLast: p => last.get(p), writeLast: async (p, value) => last.set(p, value),
+      modelFor: async () => model, sessionExists: () => true });
+    let speeds = mount();
+    const input = sessionId => ({ sessionId, provider: model.provider, model: model.id });
+    const observe = id => firstUse === 'state' ? speeds.state(input(id)) : speeds.beginStep(id, input(id));
+    await observe('a');
+    await speeds.select({ ...input('b'), tier: 'priority', confirmed: true });
+    assert.equal((await speeds.state(input('a'))).selected, 'default', 'A must not follow B to Priority');
+    await observe('c');
+    await speeds.select({ ...input('b'), tier: 'default' });
+    speeds = mount();
+    for (const [id, expected] of [['a', 'default'], ['c', 'priority'], ['d', 'default']]) {
+      assert.equal((await speeds.state(input(id))).selected, expected, id);
+      await speeds.beginStep(id, input(id));
+      assert.equal(await speeds.capture({ ...input(id), conversation: true }, model), expected, id);
+    }
+  });
+}
 
 // small/spec — user decision: switching models returns to Normal, like reasoning effort.
 test('changing the model returns Speed to Normal', async () => {

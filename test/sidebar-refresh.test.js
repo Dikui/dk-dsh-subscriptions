@@ -82,18 +82,19 @@ test('a connected account without a quota endpoint is never force-refreshed and 
   } finally { f.api.dispose(); panel.dispose(); }
 });
 
-test('a failed force refresh keeps eligibility so the next click retries immediately', async () => {
+test('a failed force refresh hides the account from the sidebar until a successful retry', async () => {
   const f = fixture();
   const panel = await panelHarness({ ...f, quota: true });
   try {
     trigger(panel).props.onClick(); await panel.flush();
     f.failNext('kimi-coding');
     refreshButton(panel).props.onClick(); await panel.flush();
-    assert.ok(panel.text(dialog(panel)).includes('Could not fetch quota'), panel.text(dialog(panel)));
+    assert.doesNotMatch(panel.text(dialog(panel)), /Kimi Code|Could not fetch quota/);
+    assert.match(panel.text(dialog(panel)), /OpenAI · ChatGPT/);
     assert.equal(f.quotaCalls.filter(id => id === 'kimi-coding').length, 2, 'first force failed at the vendor');
     refreshButton(panel).props.onClick(); await panel.flush();
     assert.equal(f.quotaCalls.filter(id => id === 'kimi-coding').length, 3, 'the retry asks the vendor again');
-    assert.ok(!panel.text(dialog(panel)).includes('Could not fetch quota'));
+    assert.match(panel.text(dialog(panel)), /Kimi Code/);
     assert.ok(label(panel).includes('20%'), label(panel));
   } finally { f.api.dispose(); panel.dispose(); }
 });

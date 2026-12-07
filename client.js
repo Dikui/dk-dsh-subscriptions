@@ -9,6 +9,8 @@ window.__ModuleLoader__.load({
         title: 'Subscriptions', intro: 'Manage subscription accounts and data tools used by model access.', navigation: 'Subscription pages', modelsPage: 'Model connections', toolsPage: 'Data tools',
         speed: 'Speed', speedNormal: 'Normal', speedDefaultOnly: 'Default only · this model has no verified switchable speed tiers',
         speedLoading: 'Loading speed…', speedError: 'Speed unavailable · retry', speedSaving: 'Saving speed…',
+        speedCost: 'May use more quota or incur extra charges.',
+        speedGrokCost: 'Extra charges may apply. OAuth entitlement and subscription-only billing are unverified.',
         speedStale: 'The saved speed is no longer supported. Select Normal before continuing.',
         speedChanged: 'The selected model changed. Reload Speed and try again.',
         close: 'Close', loading: 'Loading subscriptions…', retry: 'Retry', connect: 'Connect', reconnect: 'Reconnect', cancel: 'Cancel authorization', logout: 'Remove credential',
@@ -23,19 +25,15 @@ window.__ModuleLoader__.load({
         grokNews: 'Grok and OpenCode', grokDocs: 'Official headless scripting docs',
         catalogVendor: 'Provider catalog · model access and subscription billing are not verified',
         accountModels: 'Remote model catalog', accountNoModels: 'No selectable remote models loaded',
-        quota: 'Subscription quota', quotaUnknown: 'Quota unknown', quotaUnloaded: 'Connect to load quota', quotaLoading: 'Loading quota…',
-        quotaUnsupported: 'No verified OAuth quota endpoint · quota unavailable', quotaNone: 'No quota to display', quotaPartial: 'Some quota details are unavailable',
+        quota: 'Subscription quota', quotaUnknown: 'Quota unknown', quotaLoading: 'Loading quota…',
+        quotaNone: 'No quota to display', quotaPartial: 'Some quota details are unavailable',
+        quotaUnavailable: 'Quota unavailable', quotaNeedsKey: 'Configure an OpenCode Go API key reference to see quota.',
         refreshQuota: 'Refresh quota · no inference request', refreshingQuota: 'Refreshing quota…',
         quotaRemaining: 'remaining', quotaResets: 'Resets', quotaUpdated: 'Updated', quotaStale: 'Stale · refresh to update', unknown: 'Unknown',
         quotaShort: 'Quota', quotaNotConnected: 'Not connected', quotaUnsupportedShort: 'Unsupported', quotaUnavailableShort: 'Unavailable',
         quotaPrimary: 'Primary limit', quotaSecondary: 'Secondary limit', quota5h: '5-hour limit', quota7d: '7-day limit',
         quotaMonthTotal: 'Monthly total', quotaMonthCode: 'Monthly coding', quotaUsage: 'Usage limit', quotaWindow: 'Quota window',
         quotaHours: 'h', quotaDays: 'days', quotaMinutes: 'min', quotaSeconds: 's',
-        quotaError: 'Could not fetch quota metadata. Model and authorization status are unaffected.',
-        quotaDenied: 'Quota endpoint rejected this credential or connection (HTTP 401/403). Reconnect or check the backend network.',
-        quotaInvalid: 'Quota metadata is missing or unsupported. Unknown values are not zero or unlimited.',
-        quotaRateLimit: 'Quota metadata was rate limited. Wait before refreshing; no inference request was sent.',
-        quotaChanged: 'The credential changed during quota discovery. Refresh quota.',
         refreshModels: 'Refresh model catalog · no inference request', refreshingModels: 'Refreshing model catalog…',
         catalogNetwork: 'Could not reach the model catalog. Check the connection or refresh the list.',
         catalogStale: 'Showing the last verified list for this account. The catalog will be checked again before sending.',
@@ -68,6 +66,7 @@ window.__ModuleLoader__.load({
         regionError: 'OpenAI rejected the country or region of the DSH backend connection (HTTP 403). Check DSH’s HTTPS_PROXY setting and supported-region access; browser access alone does not verify the backend network. On macOS this plugin reads the system HTTPS proxy when loaded; explicit proxy variables win. Restart DSH after changing those settings.',
         exchangeError: 'The authorization code could not be exchanged for a token. Start a new authorization; if it fails again, check the DSH backend network and proxy settings.',
         callbackError: 'The callback does not match this authorization or has no code. Start a new authorization and use its latest callback.',
+        accountChanged: 'The subscription account changed. Check the refreshed account before trying again.',
         accountError: 'The official adapter could not read the account ID from the returned token. Check the installed adapter version before retrying.',
         networkError: 'The DSH backend could not reach the provider. Check its network and proxy settings; the browser may use a different connection.',
         saveError: 'The authorization flow finished without saving a usable credential. Reconnect; if it repeats, check the official adapter and credential service.',
@@ -76,6 +75,8 @@ window.__ModuleLoader__.load({
         title: 'Subscriptions', intro: '管理订阅账号和模型访问使用的数据工具。', navigation: '订阅管理子页', modelsPage: '模型接入', toolsPage: '数据工具',
         speed: 'Speed', speedNormal: '正常', speedDefaultOnly: '仅默认速度 · 此模型没有已验证的可切换速度档位',
         speedLoading: '正在加载速度…', speedError: '速度不可用 · 重试', speedSaving: '正在保存速度…',
+        speedCost: '可能增加额度消耗或产生额外费用。',
+        speedGrokCost: '可能产生额外费用。OAuth 套餐权益及是否仅扣订阅额度尚未验证。',
         speedStale: '已保存的速度不再受支持，请先选择正常档位再继续。',
         speedChanged: '所选模型已变化，请重新加载速度后重试。',
         close: '关闭', loading: '正在加载订阅…', retry: '重试', connect: '连接', reconnect: '重新连接', cancel: '取消授权', logout: '移除凭证',
@@ -90,19 +91,15 @@ window.__ModuleLoader__.load({
         grokNews: 'Grok 与 OpenCode', grokDocs: '官方无头脚本文档',
         catalogVendor: '厂商远端目录 · 未验证逐模型权限或订阅扣费',
         accountModels: '远端模型目录', accountNoModels: '尚未加载可选择的远端模型',
-        quota: '订阅额度', quotaUnknown: '额度未知', quotaUnloaded: '连接后加载额度', quotaLoading: '正在加载额度…',
-        quotaUnsupported: '没有已验证的 OAuth 额度接口 · 额度不可用', quotaNone: '暂无可显示的额度', quotaPartial: '部分额度信息不可用',
+        quota: '订阅额度', quotaUnknown: '额度未知', quotaLoading: '正在加载额度…',
+        quotaNone: '暂无可显示的额度', quotaPartial: '部分额度信息不可用',
+        quotaUnavailable: '额度不可用', quotaNeedsKey: '配置 OpenCode Go API 密钥引用后即可查看额度。',
         refreshQuota: '刷新额度 · 不发送推理请求', refreshingQuota: '正在刷新额度…',
         quotaRemaining: '剩余', quotaResets: '重置', quotaUpdated: '更新于', quotaStale: '数据已过期 · 请刷新', unknown: '未知',
         quotaShort: '额度', quotaNotConnected: '未连接', quotaUnsupportedShort: '不支持', quotaUnavailableShort: '不可用',
         quotaPrimary: '主要限额', quotaSecondary: '次要限额', quota5h: '5 小时限额', quota7d: '7 天限额',
         quotaMonthTotal: '每月总额度', quotaMonthCode: '每月编码额度', quotaUsage: '使用限额', quotaWindow: '额度窗口',
         quotaHours: '小时', quotaDays: '天', quotaMinutes: '分钟', quotaSeconds: '秒',
-        quotaError: '未能获取额度元数据，不影响模型和授权状态。',
-        quotaDenied: '额度接口拒绝了此凭证或连接（HTTP 401/403），请重新连接或检查后台网络。',
-        quotaInvalid: '额度元数据缺失或无法识别，未知值不代表零或无限额度。',
-        quotaRateLimit: '额度查询被限流，请稍后刷新；未发送推理请求。',
-        quotaChanged: '查询额度期间凭证发生变化，请刷新额度。' ,
         refreshModels: '刷新模型目录 · 不发送推理请求', refreshingModels: '正在刷新模型目录…',
         catalogNetwork: '未能连接模型目录。请检查网络，或刷新目录重试。',
         catalogStale: '当前显示此账号上次验证的模型列表。发送消息前会重新检查目录。',
@@ -135,6 +132,7 @@ window.__ModuleLoader__.load({
         regionError: 'OpenAI 拒绝了 DSH 后台连接所在的国家或地区（HTTP 403）。请检查 DSH 的 HTTPS_PROXY 配置及支持地区；浏览器能访问不代表后台网络正常。本插件在 macOS 上加载时会读取系统 HTTPS 代理，显式代理环境变量优先；修改设置后请重启 DSH。',
         exchangeError: '授权码换取令牌失败。请重新发起授权；如果再次失败，请检查 DSH 后台的网络和代理配置。',
         callbackError: '回调与本次授权不匹配，或缺少授权码。请重新发起授权，并使用本次最新的回调。',
+        accountChanged: '订阅账号已变更，请核对刷新后的账号再试。',
         accountError: '官方适配器无法从返回的令牌中读取账号 ID。请检查已安装的适配器版本后再重试。',
         networkError: 'DSH 后台无法连接提供商。请检查后台的网络和代理配置；浏览器可能使用了不同的连接。',
         saveError: '授权流程结束，但未保存有效凭证。请重新连接；若再次出现，请检查官方适配器和凭证服务。',
@@ -143,18 +141,17 @@ window.__ModuleLoader__.load({
     const errorKeys = {
       BAD_RESPONSE: 'badResponse', UNAVAILABLE: 'unavailableError', ALREADY_IN_FLIGHT: 'inFlightError', TEST_IN_PROGRESS: 'inFlightError',
       STALE_ATTEMPT: 'staleError', STALE_PROMPT: 'staleError', MISSING_CREDENTIAL: 'missingError', UNKNOWN_MODEL: 'modelError',
-      NOT_SUBSCRIPTION_CREDENTIAL: 'credentialError', INVALID_ANSWER: 'answerError', TEST_FAILED: 'testError',
+      ACCOUNT_CHANGED: 'accountChanged', NOT_SUBSCRIPTION_CREDENTIAL: 'credentialError', INVALID_ANSWER: 'answerError', TEST_FAILED: 'testError',
       NO_FLOW: 'unavailableError', UNKNOWN_METHOD: 'unavailableError', NOT_COMMITTED: 'saveError',
       OAUTH_REGION_UNSUPPORTED: 'regionError', OAUTH_EXCHANGE_FAILED: 'exchangeError',
       OAUTH_CALLBACK_MISMATCH: 'callbackError', OAUTH_ACCOUNT_INVALID: 'accountError', NETWORK_FAILED: 'networkError',
       MODEL_CATALOG_FAILED: 'catalogError', MODEL_CATALOG_NETWORK: 'catalogNetwork', MODEL_CATALOG_DENIED: 'catalogDenied', MODEL_CATALOG_INVALID: 'catalogInvalid',
       MODEL_CATALOG_RATE_LIMIT: 'catalogRateLimit', MODEL_CATALOG_CHANGED: 'catalogChanged', MODEL_CATALOG_UNAVAILABLE: 'catalogUnavailable',
-      QUOTA_FAILED: 'quotaError', QUOTA_DENIED: 'quotaDenied', QUOTA_INVALID: 'quotaInvalid',
-      QUOTA_RATE_LIMIT: 'quotaRateLimit', QUOTA_CHANGED: 'quotaChanged', QUOTA_UNSUPPORTED: 'quotaUnsupported',
     };
     // Kimi's device-code API and browser verification page use different hosts.
     // xAI's official CLI pins accounts.x.ai as its accounts/consent origin; unknown device hosts fail closed.
     const authHosts = { 'openai-codex': ['auth.openai.com'], 'kimi-coding': ['auth.kimi.com', 'www.kimi.com'], xai: ['accounts.x.ai'] };
+    const subscriptionRoutes = new Set(Object.keys(authHosts).map(id => `subscription-${id}`));
     function trustedLink(value, provider) {
       try {
         const url = new URL(value);
@@ -193,6 +190,7 @@ window.__ModuleLoader__.load({
         && Array.isArray(data.providers) && data.providers.length === 3 && new Set(data.providers.map(p => p?.id)).size === 3
         && data.providers.every(p => p && Object.hasOwn(authHosts, p.id) && typeof p.name === 'string'
           && (p.route === null || typeof p.route === 'string') && typeof p.available === 'boolean' && typeof p.configured === 'boolean'
+          && (!p.configured || (typeof p.viewScope === 'string' && p.viewScope.trim().length > 0))
           && [null, 'grant', 'api-key'].includes(p.credentialKind) && Array.isArray(p.models)
           && p.models.every(m => m && typeof m.id === 'string' && typeof m.name === 'string')
           && p.modelCatalog && ['account', 'none'].includes(p.modelCatalog.source)
@@ -241,7 +239,7 @@ window.__ModuleLoader__.load({
       .subscriptions-lite .sl-details>div{display:grid;gap:10px;margin-top:10px}
     `;
     return {
-      inject: ['slots', 'locale'],
+      inject: ['slots', 'locale', 'remote'],
       apply(ctx) {
         ctx.effect(() => {
           const unregister = Object.entries(messages).map(([locale, dict]) => ctx.locale.register(namespace, locale, dict));
@@ -266,14 +264,9 @@ window.__ModuleLoader__.load({
       const values = quota.windows.filter(window => window.usedPercent !== null).map(window => Math.round((100 - window.usedPercent) * 10) / 10);
       return values.length ? Math.min(...values) : null;
     }
-    // One renderer for both surfaces: settings card and composer popover.
-    function quotaBody({ quota, configured, busy, disabled, refresh }) {
+    function quotaBody(quota) {
       const chinese = chineseLocale();
       return h(React.Fragment, null,
-        quota.state === 'unsupported' && h('p', { className: 'sl-status', role: 'status' }, t('quotaUnsupported')),
-        ['unloaded', 'loading'].includes(quota.state) && h('p', { className: 'sl-status', role: 'status' },
-          t(quota.state === 'loading' ? 'quotaLoading' : configured ? 'quotaUnknown' : 'quotaUnloaded')),
-        quota.state === 'error' && h('p', { className: 'sl-error', role: 'alert' }, errorText(quota.error)),
         quota.state === 'partial' && h('p', { className: 'sl-status', role: 'status' }, t('quotaPartial')),
         quota.windows.map(window => {
           const label = t(quotaNames[window.id] ?? 'quotaWindow');
@@ -293,9 +286,7 @@ window.__ModuleLoader__.load({
             h('span', { className: 'sl-status' }, `${t('quotaResets')}: ${quotaDate(chinese, window.resetsAt)}`));
         }),
         quota.updatedAt != null && h('p', { className: 'sl-status', role: 'status' },
-          `${t('quotaUpdated')}: ${quotaDate(chinese, quota.updatedAt)}${quota.stale ? ` · ${t('quotaStale')}` : ''}`),
-        refresh && quota.state !== 'unsupported' && configured && h('button', { type: 'button', disabled: disabled || busy, onClick: refresh },
-          t(busy ? 'refreshingQuota' : 'refreshQuota')));
+          `${t('quotaUpdated')}: ${quotaDate(chinese, quota.updatedAt)}${quota.stale ? ` · ${t('quotaStale')}` : ''}`));
     }
     const quotaStyles = `
       .slq{display:inline-flex;min-width:0;flex:none}
@@ -305,10 +296,11 @@ window.__ModuleLoader__.load({
       @media(hover:hover){.slq-trigger:hover{background:var(--dsw-alias-interactive-bg-hover)}}
       .slq-panel{position:fixed;z-index:1100;box-sizing:border-box;display:grid;gap:8px;max-height:min(480px,calc(100vh - 72px));overflow-y:auto;padding:12px;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-specific-menu,var(--dsw-alias-bg-layer-1));box-shadow:var(--dsw-elevation-prominent,0 8px 24px #0003);color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
       .slq-head{display:flex;align-items:center;gap:8px}.slq-head strong{color:var(--dsw-alias-label-primary);font-size:13px}
-      .slq-panel .sl-quota-row{display:grid;gap:3px}
-      .slq-panel .sl-quota-bar{box-sizing:border-box;width:100%;height:5px;border-radius:999px;overflow:hidden;background:var(--dsw-alias-border-l2,rgba(127,127,127,.28))}
-      .slq-panel .sl-quota-bar-fill{display:block;height:100%;border-radius:inherit;background:var(--dsw-alias-state-business-primary,#7aaaff)}
-      .slq-panel .sl-status{font-size:11px;color:var(--dsw-alias-label-caption)}.slq-panel .sl-error{color:var(--dsw-alias-state-error-primary)}
+      .slq-content .sl-quota-row{display:grid;gap:3px}
+      .slq-content .sl-quota-bar{box-sizing:border-box;width:100%;height:5px;border-radius:999px;overflow:hidden;background:var(--dsw-alias-border-l2,rgba(127,127,127,.28))}
+      .slq-content .sl-quota-bar-fill{display:block;height:100%;border-radius:inherit;background:var(--dsw-alias-state-business-primary,#7aaaff)}
+      .slq-panel .sl-status{font-size:11px;color:var(--dsw-alias-label-caption)}
+      .slq-settings .sl-card{gap:8px;overflow-wrap:anywhere}
       .slq-panel button{font:inherit;color:inherit;background:transparent;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;padding:4px 8px;cursor:pointer}
       .slq-panel button:disabled{opacity:.5;cursor:not-allowed}
       .slq-section{display:grid;gap:6px;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l1)}
@@ -322,31 +314,20 @@ window.__ModuleLoader__.load({
       h('path', { d: 'M5.2 12.85A5.6 5.6 0 1 1 10.8 12.85' }),
       h('path', { d: 'M8 8 10.83 5.17' }),
       h('circle', { cx: 8, cy: 8, r: 1.15, fill: 'currentColor', stroke: 'none' }));
-    // Sidebar footer gauge: every subscription account, refreshed when hovered.
-    function SidebarQuota() {
-      React.useSyncExternalStore(subscribe, snapshot, snapshot);
+    const hasQuota = quota => ['ready', 'partial'].includes(quota.state);
+    function useSubscriptionQuota({ watchCredentials = false } = {}) {
       const [items, setItems] = React.useState(null);
-      const [open, setOpen] = React.useState(false);
-      const [position, setPosition] = React.useState(null);
       const [busy, setBusy] = React.useState(false);
-      const generation = React.useRef(0), active = React.useRef(null), trigger = React.useRef(null), closeTimer = React.useRef(null);
+      const generation = React.useRef(0), active = React.useRef(null);
       const capability = React.useRef(new Map());
-      async function post(id, action, signal) {
-        const response = await fetch('/api/subscriptions-lite', { method: 'POST', credentials: 'same-origin', cache: 'no-store', signal,
-          headers: { 'Content-Type': 'application/json', 'X-Subscriptions-Lite': '1' },
-          body: JSON.stringify({ action, provider: id }) });
-        const value = await response.json();
-        if (!response.ok || value?.error) throw new Error(typeof value?.error === 'string' ? value.error : 'REQUEST_FAILED');
-        return value;
-      }
       async function send(id, force, signal) {
         // A force request only acknowledges the upstream attempt; the display always comes from a following narrow read
         // in the same generation, so a failed attempt never falls back to the previous account's snapshot.
         if (force) {
-          const ack = await post(id, 'quota', signal);
+          const ack = await request({ action: 'quota', provider: id }, signal);
           if (ack?.ok !== true) throw new Error('BAD_RESPONSE');
         }
-        const value = await post(id, 'quota-state', signal);
+        const value = await request({ action: 'quota-state', provider: id }, signal);
         if (!value || value.provider !== id || typeof value.configured !== 'boolean' || !value.quota
           || !validQuota(value.quota, value.configured)) throw new Error('BAD_RESPONSE');
         return value;
@@ -379,12 +360,54 @@ window.__ModuleLoader__.load({
           else if (result.drop) capability.current.delete(result.id);
         }
         setBusy(false);
-        setItems(results.map(result => result.value ? { id: result.id, ...result.value } : { id: result.id, error: result.error }));
+        setItems(results.map(({ id, value, error }) => ({ id, ...value, error, knownAccount: capability.current.get(id)?.configured === true && capability.current.get(id)?.supported === true })));
       }
       React.useEffect(() => {
+        const invalidate = () => {
+          // Clear old percentages before asking the server to validate the new credential.
+          setItems(null);
+          capability.current.clear();
+          refresh();
+        };
+        const disposers = watchCredentials ? [
+          ctx.remote?.$on('credentials/record-updated', invalidate),
+          ctx.remote?.$on('credentials/reference-updated', invalidate),
+          ctx.on?.('connection/reset', invalidate),
+        ] : [];
         refresh();
-        return () => { generation.current++; active.current?.abort(); };
-      }, []);
+        return () => { generation.current++; active.current?.abort(); disposers.forEach(dispose => dispose?.()); };
+      }, [watchCredentials]);
+      const list = items ?? [];
+      const capable = list.filter(item => item.configured && item.quota?.source === 'account');
+      const requestFailed = list.some(item => item.error);
+      return { items, capable, requestFailed, canRefresh: capable.length > 0 || requestFailed, busy, refresh, setItems };
+    }
+    function SettingsQuota() {
+      React.useSyncExternalStore(subscribe, snapshot, snapshot);
+      const { items, requestFailed, canRefresh, busy, refresh } = useSubscriptionQuota({ watchCredentials: true });
+      const shown = items?.filter(item => (item.quota?.source === 'account' && (item.configured || item.id === 'opencode-go'))
+        || (item.error && item.knownAccount)) ?? [];
+      const titleId = React.useId();
+      return h('section', { className: 'subscriptions-lite sl-embedded slq-settings slq-content', 'aria-labelledby': titleId },
+        h('style', null, styles + quotaStyles),
+        h('header', null, h('h2', { id: titleId }, t('quota')),
+          h('div', { className: 'sl-actions' }, h('button', { type: 'button', disabled: items === null || busy || !canRefresh,
+            onClick: () => refresh(true) }, t(busy && items !== null ? 'refreshingQuota' : 'refreshQuota')))),
+        items === null ? h('p', { className: 'sl-status', role: 'status' }, t('quotaLoading'))
+          : h(React.Fragment, null,
+            shown.map(item => h('article', { key: item.id, className: 'sl-card', 'aria-label': quotaProviderNames[item.id] },
+              h('h3', null, quotaProviderNames[item.id]),
+              item.quota && hasQuota(item.quota) ? quotaBody(item.quota)
+                : h('p', { className: 'sl-status', role: 'status' }, t(!item.configured && item.quota ? 'quotaNeedsKey' : 'quotaUnavailable')))),
+            !shown.length && h('p', { className: 'sl-status', role: 'status' }, t(requestFailed ? 'quotaUnavailable' : 'quotaNone'))));
+    }
+    // Sidebar footer gauge: every readable subscription account, refreshed when hovered.
+    function SidebarQuota() {
+      React.useSyncExternalStore(subscribe, snapshot, snapshot);
+      const { items, capable, requestFailed, canRefresh, busy, refresh, setItems } = useSubscriptionQuota();
+      const [open, setOpen] = React.useState(false);
+      const [position, setPosition] = React.useState(null);
+      const trigger = React.useRef(null), closeTimer = React.useRef(null);
       React.useEffect(() => {
         const doc = typeof document === 'undefined' ? null : document;
         if (!open || !doc || !window.addEventListener) return;
@@ -409,6 +432,7 @@ window.__ModuleLoader__.load({
       React.useEffect(() => () => clearTimeout(closeTimer.current), []);
       function openPanel() {
         cancelClose();
+        if (open) return;
         const rect = trigger.current?.getBoundingClientRect?.();
         const viewportWidth = typeof window.innerWidth === 'number' ? window.innerWidth : 0;
         const viewportHeight = typeof window.innerHeight === 'number' ? window.innerHeight : 0;
@@ -416,29 +440,25 @@ window.__ModuleLoader__.load({
         setPosition(rect && viewportWidth && viewportHeight
           ? { width, left: Math.max(8, Math.min(rect.left, viewportWidth - width - 8)), bottom: viewportHeight - rect.top + 8 }
           : { width });
+        // Check current credentials before exposing any percentages from a previous opening.
+        setItems(null);
         setOpen(true);
-        if (!busy) refresh();
+        refresh();
       }
       function toggle() {
         if (open) setOpen(false);
         else openPanel();
       }
       const chinese = chineseLocale();
-      const list = items ?? [];
-      const connected = list.filter(item => item.configured);
-      // A provider without a quota source (for example Grok) is not a quota row.
-      const capable = list.filter(item => item.configured && (item.error
-        || (item.quota && item.quota.state !== 'unsupported' && item.quota.source !== 'none')));
-      const shown = list.filter(item => {
-        if (item.quota && (item.quota.state === 'unsupported' || item.quota.source === 'none')) return false;
-        return Boolean(item.configured || item.error);
-      });
-      const lowests = capable.map(item => item.quota ? quotaLowest(item.quota) : null).filter(value => value !== null);
+      const connected = items?.some(item => item.configured);
+      // A failed read hides the provider, not the ability to retry it.
+      const shown = capable.filter(item => hasQuota(item.quota));
+      const lowests = shown.map(item => quotaLowest(item.quota)).filter(value => value !== null);
       const percent = lowests.length ? `${Math.round(Math.min(...lowests) * 10) / 10}%` : null;
-      const failed = items !== null && shown.length > 0 && shown.every(item => item.error || item.quota?.state === 'error');
+      const failed = !shown.length && (requestFailed || capable.some(item => item.quota.state === 'error'));
       const value = failed ? t('quotaUnavailableShort')
         : items === null ? '\u2026'
-        : !connected.length ? t('quotaNotConnected')
+        : !connected ? t('quotaNotConnected')
         : !capable.length ? t('quotaUnsupportedShort')
         : percent ?? t('quotaUnknown');
       const title = percent ? `${t('quota')} · ${chinese ? `${t('quotaRemaining')} ${percent}` : `${percent} ${t('quotaRemaining')}`}`
@@ -447,7 +467,7 @@ window.__ModuleLoader__.load({
         h('style', null, quotaStyles),
         h('button', { ref: trigger, type: 'button', className: 'slq-trigger', 'aria-haspopup': 'dialog', 'aria-expanded': open,
           title, 'aria-label': title, onClick: toggle, onMouseEnter: openPanel, onMouseLeave: scheduleClose }, quotaIcon),
-        open && h('div', { className: 'slq-panel', role: 'dialog', 'aria-label': t('quota'), style: position ?? undefined,
+        open && h('div', { className: 'slq-panel slq-content', role: 'dialog', 'aria-label': t('quota'), style: position ?? undefined,
           onMouseEnter: cancelClose, onMouseLeave: scheduleClose },
           h('div', { className: 'slq-head' }, h('strong', null, t('quota'))),
           items === null
@@ -456,10 +476,9 @@ window.__ModuleLoader__.load({
               shown.length
                 ? shown.map(item => h('div', { key: item.id, className: 'slq-section' },
                   h('div', { className: 'slq-provider' }, quotaProviderNames[item.id]),
-                  item.error ? h('p', { className: 'sl-error', role: 'alert' }, errorText(item.error))
-                    : quotaBody({ quota: item.quota, configured: true, busy, disabled: busy })))
+                  quotaBody(item.quota)))
                 : h('p', { className: 'sl-status', role: 'status' }, t('quotaNone')),
-              h('button', { type: 'button', disabled: busy || !shown.length, onClick: () => refresh(true) },
+              h('button', { type: 'button', disabled: busy || !canRefresh, onClick: () => refresh(true) },
                 t(busy ? 'refreshingQuota' : 'refreshQuota')))));
     }
         function Prompt({ prompt, disabled, answer }) {
@@ -483,8 +502,8 @@ window.__ModuleLoader__.load({
           const current = state.current;
           const provider = current?.provider, model = current?.model;
           // The host resolves model-declared and request-level capabilities.
-          // The client only scopes this plugin to subscription routes.
-          const supported = state.routable !== false && typeof provider === 'string' && provider.startsWith('subscription-') && typeof model === 'string';
+          // Other plugins can also own subscription-prefixed routes.
+          const supported = state.routable !== false && subscriptionRoutes.has(provider) && typeof model === 'string';
           const [speed, setSpeed] = React.useState(null);
           const [error, setError] = React.useState(null);
           const [busy, setBusy] = React.useState(false);
@@ -526,6 +545,10 @@ window.__ModuleLoader__.load({
           const currentSpeed = speed && speed.sessionId === sessionId && speed.provider === provider && speed.model === model ? speed : null;
           if (!supported) return null;
           const label = tier => tier.id === 'default' && tier.name === 'Normal' ? t('speedNormal') : tier.name;
+          // The native picker exposes these labels before authorization, including on touch and keyboard.
+          const cost = currentSpeed?.tiers.some(tier => tier.id !== 'default')
+            ? t(provider === 'subscription-xai' ? 'speedGrokCost' : 'speedCost') : null;
+          const optionLabel = tier => tier.id === 'default' ? label(tier) : `${label(tier)} · ${cost}`;
           async function choose(tier) {
             if (busy || saving.current || (tier === currentSpeed.selected && !currentSpeed.stale)) return;
             saving.current = true;
@@ -548,6 +571,9 @@ window.__ModuleLoader__.load({
               .sl-speed-value{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
               .sl-speed-chevron{flex:none;width:14px;height:14px;color:var(--dsw-alias-label-caption);pointer-events:none}
               .sl-speed-control select{position:absolute;inset:0;box-sizing:border-box;width:100%;min-width:0;max-width:none;height:100%;margin:0;padding:0;border:0;opacity:0;cursor:pointer;font:inherit}
+              .sl-speed-cost{display:none;position:absolute;bottom:100%;inset-inline-end:0;z-index:1100;box-sizing:border-box;width:max-content;max-width:min(240px,70vw);padding:6px 8px;border:1px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm,4px);background:var(--dsw-specific-menu,var(--dsw-alias-bg-layer-1));color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.5;white-space:normal}
+              .sl-speed-control:focus-within .sl-speed-cost{display:block}
+              @media(hover:hover){.sl-speed-control:hover .sl-speed-cost{display:block}}
               .sl-speed-control:has(select:disabled){color:var(--dsw-alias-label-caption)}
               .sl-speed-control:has(select:focus-visible){box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary))}
               .sl-speed button{font:inherit;color:inherit;background:transparent;border:0;border-radius:var(--dsw-radius-sm,4px);height:28px;padding:0 8px;cursor:pointer}
@@ -561,12 +587,13 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'sl-speed-value', 'aria-hidden': true }, label(currentSpeed.tiers.find(tier => tier.id === currentSpeed.selected))),
                   currentSpeed.tiers.length > 1 && h('svg', { className: 'sl-speed-chevron', viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
                     h('path', { d: 'm6 9 6 6 6-6', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' })),
-                  h('select', { id, 'aria-label': t('speed'), value: currentSpeed.selected,
+                  cost && h('span', { id: `${id}-cost`, className: 'sl-speed-cost', role: 'tooltip' }, cost),
+                  h('select', { id, 'aria-label': t('speed'), 'aria-describedby': cost ? `${id}-cost` : undefined, value: currentSpeed.selected,
                     disabled: busy || state.pending !== null || currentSpeed.tiers.length < 2,
                     title: currentSpeed.stale ? t('speedStale') : currentSpeed.tiers.find(tier => tier.id === currentSpeed.selected)?.description
                       ?? (currentSpeed.tiers.length < 2 ? t('speedDefaultOnly') : undefined),
                     onChange: event => choose(event.target.value),
-                  }, currentSpeed.tiers.map(tier => h('option', { key: tier.id, value: tier.id }, label(tier))))),
+                  }, currentSpeed.tiers.map(tier => h('option', { key: tier.id, value: tier.id }, optionLabel(tier))))),
                 currentSpeed.stale && h('button', { type: 'button', disabled: busy, title: t('speedStale'), onClick: () => choose('default') }, t('speedNormal'))));
         }
         function Panel({ close, embedded = close === undefined }) {
@@ -639,15 +666,18 @@ window.__ModuleLoader__.load({
                 if (currentRevision !== revision) { queued = true; return; }
                 running = data.providers.some(p => p.attempt?.state === 'running');
                 for (const p of data.providers) {
-                  updateAuthWindow(p.id, p.attempt);
-                  if (p.attempt && p.attempt.id === owned.current.get(p.id) && p.attempt.state !== 'running') owned.current.delete(p.id);
+                  const attemptId = owned.current.get(p.id);
+                  if (attemptId && (p.attempt?.id !== attemptId || p.attempt.state !== 'running')) {
+                    owned.current.delete(p.id);
+                    releaseAuthWindow(p.id);
+                  } else updateAuthWindow(p.id, p.attempt);
                 }
                 setStatus({ providers: data.providers, vendorTools: data.vendorTools, loading: false, error: null });
               } catch (error) {
                 if (active) setStatus(previous => ({ ...previous, loading: false, error: error.message }));
               } finally {
                 pending = false;
-                if (active && (queued || running)) timer = setTimeout(refresh, queued ? 0 : 1000);
+                if (active && (queued || running || owned.current.size)) timer = setTimeout(refresh, queued ? 0 : 1000);
                 queued = false;
               }
             }
@@ -672,13 +702,15 @@ window.__ModuleLoader__.load({
             setResults(previous => ({ ...previous, [provider]: null }));
             current.invalidate();
             try {
-              const data = await request({ action, provider, ...extra }, current.signal);
+              // After submitting login, keep its reply alive across unmount: only its ID can cancel the grant safely.
+              const data = await request({ action, provider, ...extra }, action === 'login' ? undefined : current.signal);
               if (action === 'login') {
                 if (!validAttempt(data)) throw new Error('BAD_RESPONSE');
                 if (data.state === 'running') {
                   if (!current.active()) request({ action: 'cancel', provider, attemptId: data.id }, undefined, true).catch(() => {});
                   else {
                     owned.current.set(provider, data.id);
+                    setStatus(previous => ({ ...previous, providers: previous.providers.map(p => p.id === provider ? { ...p, attempt: data } : p) }));
                     const pending = authWindows.current.get(provider);
                     if (pending) pending.attemptId = data.id;
                     updateAuthWindow(provider, data);
@@ -696,7 +728,13 @@ window.__ModuleLoader__.load({
               return true;
             } catch (error) {
               if (action === 'login') releaseAuthWindow(provider);
-              if (current.active()) setResults(previous => ({ ...previous, [provider]: { error: error.message } }));
+              if (current.active()) {
+                setResults(previous => ({ ...previous, [provider]: { error: error.message } }));
+                if (error.message === 'ACCOUNT_CHANGED') {
+                  // Drop this account's controls until a validated GET replaces them; never replay the action.
+                  setStatus(previous => ({ ...previous, providers: previous.providers.filter(p => p.id !== provider), error: error.message }));
+                }
+              }
               return false;
             } finally {
               locks.current.delete(provider);
@@ -792,7 +830,7 @@ window.__ModuleLoader__.load({
                   h('button', { type: 'button', disabled: disabled || isRunning || !provider.available, onClick: () => startLogin(provider.id) }, t(provider.configured ? 'reconnect' : 'connect')),
                   isRunning && h('button', { type: 'button', disabled, onClick: () => run(provider.id, 'cancel', { attemptId: attempt.id }) }, t('cancel')),
                   provider.configured && h('button', { type: 'button', disabled: disabled || isRunning, onClick: () => {
-                    if (window.confirm(t('logoutConfirm'))) run(provider.id, 'logout');
+                    if (window.confirm(t('logoutConfirm'))) run(provider.id, 'logout', { viewScope: provider.viewScope });
                   } }, t('logout'))),
                 provider.id === 'xai' && h('details', { className: 'sl-details' }, h('summary', null, t('billing')), h('div', null,
                   h('p', { className: 'sl-muted' }, t('xai')),
@@ -809,7 +847,7 @@ window.__ModuleLoader__.load({
                       !provider.models.length && h('option', { value: '' }, t('accountNoModels')), provider.models.map(item => h('option', { key: item.id, value: item.id }, item.name)))),
                   h('button', { type: 'button', disabled: disabled || isRunning || !provider.configured || !model, onClick: () => {
                     const warning = provider.id === 'xai' ? `\n${t('xai')}` : '';
-                    if (window.confirm(`${t('testConfirm')}\n${model}${warning}`)) run(provider.id, 'test', { model });
+                    if (window.confirm(`${t('testConfirm')}\n${model}${warning}`)) run(provider.id, 'test', { model, viewScope: provider.viewScope });
                   } }, t(busy[provider.id] === 'test' ? 'testing' : 'test')))),
                 attempt && h('div', { className: 'sl-flow' },
                   h('p', { role: 'status' }, t(attempt.state)),
@@ -857,6 +895,9 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('settings.models.footer', () => ctx.slots.register({
           name: 'settings.models.footer', id: 'dk-dsh-subscriptions-accounts', order: 10,
         }, Panel));
+        ctx.slots.inject('settings.models.footer', () => ctx.slots.register({
+          name: 'settings.models.footer', id: 'dk-dsh-subscriptions-settings-quota', order: 9,
+        }, SettingsQuota));
       },
     };
   },

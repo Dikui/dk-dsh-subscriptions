@@ -27,8 +27,8 @@ function validatedModels(value) {
 
 // Sources provide an opaque account identity and normalized native model descriptors.
 // Identity is never public; one instance owns one vendor's cache and in-flight query.
-function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, loadValue, validate, empty, errorPrefix,
-  scope = 'account', retainValueOnRefresh = false, retryFailedCatalog = false, onChange = () => {} }) {
+function createAccountMetadata({ readIdentity, identityForGrant, resolveIdentity = readIdentity, loadValue, validate, empty, errorPrefix,
+  scope = 'account', retainValueOnRefresh = false, retryFailedCatalog = false, onChange = () => {}, onFailureVisibilityChange }) {
   const code = suffix => `${errorPrefix}_${suffix}`;
   // modelsIdentity records the grant the display was validated for. The display is only shown
   // again for that same grant; any other identity must read its own catalog first.
@@ -42,6 +42,14 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
     if (needsDisplayCheck && state === readingState && identity === modelsIdentity) needsDisplayCheck = false;
   }
   let state = { source: 'account', scope, state: 'unloaded', error: null, updatedAt: null };
+  // Track the last settled failure separately from loading. A retry must not
+  // briefly restore a hidden listing or carry an old grant's failure to a new one.
+  let failedIdentity;
+  function setFailedIdentity(identity) {
+    if (failedIdentity === identity) return;
+    failedIdentity = identity;
+    onFailureVisibilityChange?.();
+  }
   function cancelRecovery() {
     clearTimeout(recoveryTimer);
     recoveryTimer = undefined;
@@ -74,6 +82,7 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
     modelsIdentity = undefined;
     needsDisplayCheck = false;
     state = { source: 'account', scope, state: 'unloaded', error: null, updatedAt: null };
+    setFailedIdentity(undefined);
     if (changed) onChange();
   }
   // Drop a previous grant's descriptors from every SDK path without cancelling the
@@ -187,6 +196,7 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
       checkedAt = Date.now();
       state = { source: 'account', scope, state: 'ready', error: null, updatedAt: checkedAt };
       recoveryUsed = false;
+      setFailedIdentity(undefined);
       onChange();
     })().catch(error => {
       const errorCode = generation !== current.generation ? code('CHANGED')
@@ -198,6 +208,8 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
         checkedAt = Date.now();
         state = { source: 'account', scope, state: keepDisplay ? 'stale' : 'error', error: errorCode,
           updatedAt: keepDisplay ? state.updatedAt : null };
+        // Cancellation, missing credentials and a changed grant aren't quota failures.
+        if (errorCode !== code('CHANGED') && errorCode !== 'MISSING_CREDENTIAL') setFailedIdentity(initial);
         if (retryFailedCatalog && !recoveryUsed) {
           if (networkFailure) scheduleRecovery(NETWORK_RECOVERY_MS);
           else if (errorCode === code('FAILED')) scheduleRecovery(METADATA_TTL_MS);
@@ -212,7 +224,7 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
   // Display read: answers from the last validated collection and, when it is stale,
   // starts one refresh whose settled result is announced through onChange. It never
   // waits for that refresh and never authorizes anything (ensure/prepareCall/stream do).
-  async function observe({ signal } = {}) {
+  async function observe({ signal, isHidden } = {}) {
     signal?.throwIfAborted();
     const readingGeneration = identityGeneration, readingCatalogGeneration = generation, priorDisplay = modelsIdentity, readingState = state;
     const identitySignal = AbortSignal.any([identityController.signal, AbortSignal.timeout(10000)]);
@@ -255,24 +267,40 @@ function createAccountMetadata({ readIdentity, resolveIdentity = readIdentity, l
       const stale = !checkedAt || Date.now() - checkedAt >= METADATA_TTL_MS;
       if (state.state === 'unloaded' || stale) void ensure().catch(() => {});
     }
+    if (isHidden?.(identity)) return { ...snapshot(), models: empty, current: false, hidden: true };
     return { ...snapshot(), models: current ? models : empty, current };
   }
-  return { ensure, observe, clear, getValue: () => needsDisplayCheck ? empty : models, status: () => ({ ...state }) };
+  // No I/O or refresh: pair a caller's last grant read with the cache it actually owns.
+  // A stale reader hides the value locally, never clearing another reader's flight.
+  function snapshotFor(grant) {
+    const identity = identityForGrant?.(grant);
+    if (identity && owner === identity) return { ...state,
+      models: !needsDisplayCheck && modelsIdentity === identity ? models : empty };
+    return { source: 'account', scope, state: 'unloaded', error: null, updatedAt: null, models: empty };
+  }
+  function isAuthorizedFor(grant) {
+    return state.state === 'ready' && !flight && !needsDisplayCheck && Date.now() - checkedAt < METADATA_TTL_MS
+      && modelsIdentity !== undefined && identityForGrant?.(grant) === modelsIdentity;
+  }
+  return { ensure, observe, clear, snapshotFor, isAuthorizedFor, failedForIdentity: identity => identity !== undefined && identity === failedIdentity,
+    getValue: () => needsDisplayCheck ? empty : models, status: () => ({ ...state }) };
 }
 
 export function createAccountModels({ loadModels, ...options }) {
   const metadata = createAccountMetadata({ ...options, retainValueOnRefresh: true, retryFailedCatalog: true, loadValue: loadModels,
     validate: validatedModels, empty: [], errorPrefix: 'MODEL_CATALOG' });
   return { ensure: metadata.ensure, observe: metadata.observe, clear: metadata.clear, status: metadata.status,
-    getModels: metadata.getValue };
+    getModels: metadata.getValue, snapshotFor: metadata.snapshotFor, isAuthorizedFor: metadata.isAuthorizedFor };
 }
 
 export function createAccountQuota({ loadModels, ...options }) {
   const metadata = createAccountMetadata({ ...options, loadValue: loadModels, validate: value => value,
     empty: null, errorPrefix: 'QUOTA' });
-  return { ensure: metadata.ensure, clear: metadata.clear, status() {
-    const state = metadata.status(), value = metadata.getValue();
+  function quotaStatus(state, value) {
     return { ...state, state: state.state === 'ready' && value?.partial ? 'partial' : state.state,
       stale: state.updatedAt !== null && Date.now() - state.updatedAt >= METADATA_TTL_MS, windows: value?.windows ?? [] };
-  } };
+  }
+  return { ensure: metadata.ensure, clear: metadata.clear, failedForIdentity: metadata.failedForIdentity,
+    status: () => quotaStatus(metadata.status(), metadata.getValue()),
+    statusFor(grant) { const { models, ...state } = metadata.snapshotFor(grant); return quotaStatus(state, models); } };
 }

@@ -10,6 +10,9 @@ function makePopup(replace = () => {}) {
   const document = { title: '', body: { textContent: '' }, head: { append: value => meta.push(value) }, createElement: () => ({}) };
   return { closed: false, opener: {}, document, meta, location: { href: 'about:blank', replace }, close() { this.closed = true; } };
 }
+function connectFixture(provider, viewScope = `synthetic-${provider.id}-view`) {
+  Object.assign(provider, { configured: true, credentialKind: 'grant', viewScope });
+}
 function flowServer(provider = 'kimi-coding') {
   let attempt = null;
   const events = [];
@@ -130,7 +133,7 @@ test('tool credential guidance follows each vendor’s shared OAuth status', asy
       const state = initialStatus();
       state.vendorTools = { kimiDatasource: { enabled: true } }; // Legacy Kimi-only metadata still renders Grok as unknown.
       const provider = state.providers.find(provider => provider.id === id);
-      provider.configured = configured; provider.credentialKind = configured ? 'grant' : null;
+      if (configured) connectFixture(provider);
       const panel = await panelHarness({ fetch: async (_path, options) => {
         assert.equal(options.method, 'GET'); return Response.json(state);
       } });
@@ -174,7 +177,7 @@ test('switching subpages preserves a running authorization', async () => {
 // small/spec — the two-subpage settings request must preserve the model chosen before navigation.
 test('switching subpages preserves the selected model', async () => {
   const state = initialStatus();
-  state.providers[1].configured = true;
+  connectFixture(state.providers[1]);
   state.providers[1].modelCatalog.state = 'ready';
   state.providers[1].models = [{ id: 'kimi-first', name: 'First model' }, { id: 'kimi-second', name: 'Second synthetic model' }];
   const panel = await panelHarness({ fetch: async () => Response.json(state) });
@@ -320,6 +323,41 @@ test('A waiting tab navigated by the user is neither redirected nor closed', asy
   }
 });
 
+test('a submitted login survives closing the panel until its exact attempt can be cancelled', async () => {
+  const popup = makePopup(), cancels = [];
+  let finishLogin;
+  const panel = await panelHarness({ open: () => popup, fetch: async (_path, options) => {
+    if (options.method === 'GET') return Response.json(initialStatus());
+    const body = JSON.parse(options.body);
+    if (body.action === 'login') return new Promise((resolve, reject) => {
+      options.signal?.addEventListener('abort', () => reject(new Error('aborted before receiving the attempt ID')), { once: true });
+      finishLogin = () => resolve(Response.json({ id: 'late-login', state: 'running', prompt: null, notices: [notice] }));
+    });
+    cancels.push({ ...body, keepalive: options.keepalive }); return Response.json({ ok: true });
+  } });
+  const work = panel.button('Connect').props.onClick();
+  panel.dispose(); assert.ok(popup.closed, 'close our waiting tab immediately'); assert.deepEqual(cancels, []);
+  finishLogin(); await work; await panel.flush();
+  assert.deepEqual(cancels, [{ action: 'cancel', provider: 'kimi-coding', attemptId: 'late-login', keepalive: true }]);
+});
+
+test('login polls past a failed first status GET, recovers the link, and stops at terminal status', async () => {
+  const server = flowServer(), destinations = []; let reads = 0;
+  const panel = await panelHarness({ open: () => makePopup(value => destinations.push(value)), fetch: (path, options) => {
+    if (options.method === 'GET' && ++reads === 2) return Response.json({ error: 'REQUEST_FAILED' }, { status: 503 });
+    return server.fetch(path, options);
+  } });
+  try {
+    await panel.click('Connect'); assert.equal(reads, 2);
+    assert.equal(panel.button('Connect').props.disabled, true, 'a running login cannot be submitted twice');
+    assert.equal(panel.button('Cancel authorization').props.disabled, false, 'the POST reply enables cancellation before a successful GET');
+    server.setNotices(); await panel.poll();
+    assert.deepEqual(destinations, [url]);
+    server.fail(); await panel.poll(); const terminalReads = reads;
+    await panel.poll(); assert.equal(reads, terminalReads);
+  } finally { panel.dispose(); }
+});
+
 test('Closing a restored panel does not cancel an attempt it did not initiate', async () => {
   const server = flowServer(); server.restore();
   const panel = await panelHarness({ fetch: server.fetch });
@@ -359,7 +397,7 @@ test('account model refresh replaces any registered vendor’s names without a m
   // Synthetic responses replace the registered vendors' remote metadata.
   for (const [id, title] of [['openai-codex', 'OpenAI · ChatGPT'], ['kimi-coding', 'Kimi Code'], ['xai', 'Grok']]) {
     const state = initialStatus(), calls = [], account = state.providers.find(provider => provider.id === id);
-    account.configured = true; account.credentialKind = 'grant';
+    connectFixture(account);
     account.models = [{ id: 'server-only', name: 'Server Model' }];
     account.modelCatalog = { source: 'account', state: 'ready', error: null, updatedAt: 1 };
     const panel = await panelHarness({ fetch: async (_url, options = {}) => {
@@ -385,7 +423,7 @@ test('account model refresh replaces any registered vendor’s names without a m
 test('a catalog network outage labels the displayed list as last verified', async () => {
   for (const language of ['en', 'zh']) {
     const state = initialStatus(), account = state.providers[1];
-    account.configured = true; account.credentialKind = 'grant';
+    connectFixture(account);
     account.modelCatalog = { source: 'account', state: 'stale', error: 'MODEL_CATALOG_NETWORK', updatedAt: 1000 };
     account.models = [{ id: 'remote-model', name: 'Remote Model' }, { id: 'remote-second', name: 'Second Model' }];
     const calls = [], warning = language === 'en' ? /last verified/i : /上次验证/;
@@ -412,7 +450,7 @@ test('a catalog network outage labels the displayed list as last verified', asyn
 test('subscription cards omit quota and keep auth and model controls', async () => {
   for (const language of ['en', 'zh']) {
     const state = initialStatus(), account = state.providers[0];
-    account.configured = true; account.credentialKind = 'grant';
+    connectFixture(account);
     account.modelCatalog.state = 'ready'; account.models = [{ id: 'remote-model', name: 'Remote Model' }];
     account.quota = { source: 'account', state: 'ready', error: null, updatedAt: 1800000000000, stale: false,
       windows: [{ id: 'primary', usedPercent: 25, windowSeconds: 18000, resetsAt: 1800000000000 }] };
@@ -432,12 +470,12 @@ test('Grok warns about extra charges in both languages and tests only after conf
   for (const language of ['en', 'zh']) {
     const state = initialStatus(), posts = [], confirmations = [];
     const grok = state.providers.find(provider => provider.id === 'xai');
-    grok.configured = true; grok.credentialKind = 'grant';
+    connectFixture(grok);
     grok.modelCatalog.state = 'ready'; grok.models = [{ id: 'grok-test', name: 'Grok Test' }];
     let allowed = false;
     const panel = await panelHarness({ language, confirm: message => { confirmations.push(message); return allowed; },
       fetch: async (_url, options = {}) => {
-        if (options.method === 'POST') { posts.push(JSON.parse(options.body)); return Response.json({ ok: true, text: '2' }); }
+        if (options.method === 'POST') { posts.push(JSON.parse(options.body)); return Response.json({ ok: true, model: 'grok-test', text: 'fixture reply' }); }
         return Response.json(state);
       } });
     try {
@@ -452,7 +490,43 @@ test('Grok warns about extra charges in both languages and tests only after conf
       assert.match(confirmations[0], /grok-test/);
       assert.deepEqual(posts, []);
       allowed = true; await panel.click(label, 'Grok');
-      assert.deepEqual(posts, [{ provider: 'xai', action: 'test', model: 'grok-test' }]);
+      const result = panel.within('Grok').find(node => node.props.role === 'status' && panel.text(node).includes('fixture reply'));
+      assert.ok(result, 'the response is rendered on the Grok card');
+      assert.match(panel.text(result), language === 'en' ? /Test response · grok-test/ : /测试回复 · grok-test/);
+      assert.deepEqual(posts, [{ provider: 'xai', action: 'test', model: 'grok-test', viewScope: grok.viewScope }]);
+    } finally { panel.dispose(); }
+  }
+});
+
+test('test and logout use the displayed account; stale actions refresh without replay', async () => {
+  for (const action of ['test', 'logout']) {
+    const state = initialStatus(), account = state.providers[1], posts = [];
+    const label = action === 'test' ? 'Test selected model · uses quota' : 'Remove credential';
+    const expected = scope => ({ provider: account.id, action, viewScope: scope, ...(action === 'test' ? { model: 'shared-model' } : {}) });
+    connectFixture(account, 'account-A'); account.modelCatalog.state = 'ready';
+    account.models = [{ id: 'shared-model', name: 'Available to both' }];
+    let gets = 0, failRead = false;
+    const panel = await panelHarness({ fetch: async (_path, options) => {
+      if (options.method === 'GET') {
+        gets++;
+        return failRead ? Response.json({ error: 'REQUEST_FAILED' }, { status: 503 }) : Response.json(state);
+      }
+      const body = JSON.parse(options.body); posts.push(body);
+      return body.viewScope !== account.viewScope ? Response.json({ error: 'ACCOUNT_CHANGED' }, { status: 400 })
+        : Response.json({ ok: true, model: 'shared-model', text: 'verified result' });
+    } });
+    try {
+      account.viewScope = 'account-B'; failRead = true;
+      await panel.click(label);
+      assert.deepEqual(posts, [expected('account-A')]); assert.equal(gets, 2);
+      for (const button of panel.nodes().filter(node => node.type === 'button' && panel.text(node) === label)) {
+        assert.ok(button.props.disabled, 'an unrefreshed stale view cannot submit another action');
+      }
+      failRead = false; await panel.click('Retry', null);
+      assert.match(panel.text(panel.within('Kimi Code')[0]), /account.*changed/i);
+      assert.deepEqual(posts, [expected('account-A')], 'refresh never retries the old action');
+      await panel.click(label);
+      assert.deepEqual(posts, [expected('account-A'), expected('account-B')]);
     } finally { panel.dispose(); }
   }
 });
@@ -460,7 +534,7 @@ test('Grok warns about extra charges in both languages and tests only after conf
 test('failed account discovery shows no static names and disables inference testing', async () => {
   for (const language of ['en', 'zh']) {
     const state = initialStatus(), account = state.providers[0];
-    account.configured = true; account.credentialKind = 'grant';
+    connectFixture(account);
     account.modelCatalog = { source: 'account', state: 'error', error: 'MODEL_CATALOG_DENIED', updatedAt: null };
     const panel = await panelHarness({ language, fetch: async () => Response.json(state) });
     try {

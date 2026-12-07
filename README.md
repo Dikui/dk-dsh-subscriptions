@@ -4,7 +4,7 @@
 
 ## 版本序列
 
-当前版本 **0.0.3**，0.0.1 是独立管理后的版本序列起点；0.0.2 补默认升版规则，0.0.3 将规则文件纳入仓库，保留此前 0.1.21 的全部功能和 Git 历史，不改变已有工具、凭据或模型路由标识，也不改变 DSH 兼容范围。项目与包名由 `dk-subscriptions` 改为 `dk-dsh-subscriptions`；模型路由、工具名和 OAuth 凭证均不变。下文的 0.1.x 版本记录均为重置前的历史；仓库继续使用 [Dikui/dk-dsh-subscriptions](https://github.com/Dikui/dk-dsh-subscriptions) 的 `main` 分支。
+当前版本以 [package.json 的 `version`](<package.json>) 为准。0.0.1 是独立管理后的版本序列起点；0.0.2 补默认升版规则，0.0.3 将规则文件纳入仓库，保留此前 0.1.21 的全部功能和 Git 历史，不改变已有工具、凭据或模型路由标识，也不改变 DSH 兼容范围。项目与包名由 `dk-subscriptions` 改为 `dk-dsh-subscriptions`；模型路由、工具名和 OAuth 凭证均不变。下文的 0.1.x 版本记录均为重置前的历史；仓库继续使用 [Dikui/dk-dsh-subscriptions](https://github.com/Dikui/dk-dsh-subscriptions) 的 `main` 分支。
 
 ## 首版范围
 
@@ -26,19 +26,19 @@ Grok 复用已安装官方 SDK 的设备码登录、令牌刷新和 Responses �
 4. 三个厂商均在已登录启动、授权完成及读取模型列表时自动同步；60 秒内复用缓存，后续访问自动重查。也可点击 **刷新模型目录 · 不发送推理请求** 强制更新。新模型无需手工添加或等待 SDK 名单更新。另行点击模型测试并确认后才会发送很短的编码问题，**消耗额度；Grok 还可能额外收费**。
 5. 主会话的模型选择器使用上表的独立路由。已有其他插件的路由保持不变。
 
-插件声明的 DSH 和官方适配器 `@deepseek-ai/dsh-llm-pi-ai` 版本范围均为 `0.2.1-rc.5 || >=0.2.2-rc.1 <0.3.0`。通过安装门禁不代表范围内每个版本都经过运行验证；本次离线回归使用 DSH 桌面版 0.2.2-rc.5。更新本地 bundle 后需完全退出并重启 DSH；若安装的是打包副本而非本目录链接，先通过插件管理器重新安装新版。
+插件声明的 DSH 和官方适配器 `@deepseek-ai/dsh-llm-pi-ai` 版本范围均为 `0.2.1-rc.5 || >=0.2.2-rc.1 <0.3.0`。通过安装门禁不代表范围内每个版本都经过运行验证；本次离线回归使用 DSH 桌面版 0.2.2-rc.5。若内置推理 SDK 不支持单次请求的发送前核对，插件会拒绝推理（`MODEL_TRANSPORT_UNAVAILABLE`），不会绕过核对；账号设置和模型目录仍可使用。更新本地 bundle 后需完全退出并重启 DSH；若安装的是打包副本而非本目录链接，先通过插件管理器重新安装新版。
 
 ## 订阅额度
 
-额度只显示在 DSH 左侧边栏底部（用户头像上方）的小仪表图标；悬停展开已连接账号的额度窗口、剩余比例、重置时间与更新时间。未知字段不代表零或无限额度；只列出有可用额度来源的账号，未连接或没有额度接口的订阅（如 Grok）不显示额度行。移开或按 Esc 收起，触屏和键盘可点击展开，每次展开拉取一次窄快照。支持但暂时失败的账号仍显示错误。OpenAI 读取 `GET /backend-api/wham/usage`，Kimi 读取 `GET /coding/v1/usages`，兼容当前 `usages` 比例及旧版 `usage` / `limits`。复用共享 OAuth、官方刷新锁和插件网络作用域；不发送推理，默认不读取 API key（OpenCode Go 额度是显式开启的例外，见下）。额度在启动、登录完成及状态访问时按需同步，成功或失败缓存 60 秒，不后台轮询；点击仪表中的 **刷新额度 · 不发送推理请求** 才会强制刷新：只对已连接且有额度来源的账号发起，先确认服务端接受，再在同一请求代际内读取并展示新快照；单次上游失败后仍可立即重试，未连接或没有额度接口的账号不会被强刷。
+在 **Settings → Models** 页面底部、订阅账号设置之前的 **订阅额度** 区块，可查看额度窗口、剩余比例、重置与更新时间。已连接但读取失败的账号标为「额度不可用」，不显示假数字；凭证变化后重新读取。左侧边栏底部（用户头像上方）的小仪表仍可悬停打开，作为快速查看入口。未知字段不代表零或无限额度；只列出有可用额度来源的账号，未连接或没有额度接口的订阅（如 Grok）不显示额度行。移开或按 Esc 收起，触屏和键盘可点击展开，每次展开拉取一次窄快照。额度读取失败的账号不显示额度行；即使所有额度都不可用，也仍可在仪表中重试。OpenAI 读取 `GET /backend-api/wham/usage`，Kimi 读取 `GET /coding/v1/usages`，兼容当前 `usages` 比例及旧版 `usage` / `limits`。复用共享 OAuth、官方刷新锁和插件网络作用域；不发送推理，默认不读取 API key（OpenCode Go 额度是显式开启的例外，见下）。额度在启动、登录完成及状态访问时按需同步，成功或失败缓存 60 秒，不后台轮询；点击任一位置的 **刷新额度 · 不发送推理请求** 才会强制刷新：只对已连接且有额度来源的账号发起，先确认服务端接受，再在同一请求代际内读取并展示新快照；单次上游失败后仍可立即重试，未连接或没有额度接口的账号不会被强刷。
 
-接口错误不会隐藏授权或模型状态。设置页的状态读取使用不含额度的快照，不等待额度查询；当前仅展示 OpenAI 主／次窗口；存在额外独立限额时标为「部分额度信息不可用」。不展示 credits、钱包或货币余额，不把目录成功当作额度保证。Grok 没有已验证的官方 OAuth 订阅额度接口，因此不显示额度行；也不调用需要独立管理密钥的计费 API。数据是查询时快照，刷新不保证推理权益或订阅专属扣费。
+当前 OAuth 凭证的额度读取失败时，该订阅也暂时从模型选择列表隐藏；额度读取成功后恢复。此规则不阻止已选模型发送，不影响没有额度接口的订阅（如 Grok），也不改变订阅账号设置。订阅账号卡片的状态读取仍使用不含额度的快照，不等待独立的额度区块。OpenAI 仅展示主／次窗口；存在额外独立限额时标为「部分额度信息不可用」。不展示 credits、钱包或货币余额，不把目录成功当作额度保证。Grok 没有已验证的官方 OAuth 订阅额度接口，因此不显示额度行；也不调用需要独立管理密钥的计费 API。数据是查询时快照，刷新不保证推理权益或订阅专属扣费。
 
 ### OpenCode Go（API key，默认关闭）
 
 OpenCode Go 的用量来自官方客户端使用的 `GET https://opencode.ai/zen/go/v1/usage`：Console API key 直接作为 Bearer，不需要 workspace/org header，返回 `rolling`、`weekly`、`monthly` 三个百分比窗口。该端点来自官方客户端实现，不是公开文档承诺的稳定接口；变更时只影响额度显示，不影响推理。
 
-默认关闭。在插件配置中设置 `opencodeGoQuota: true`，并用 `opencodeApiKeyRef` 指定凭证引用（默认 `OPENCODE_GO_API_KEY`）后，侧边栏仪表会把它作为一个额度来源列出；Models 页和订阅账号面板都不显示额度。设置页不增加第四张卡，`status()` 仍只返回三个 OAuth 路由。插件只解析该引用，用 key 的 SHA-256 做账号隔离，不记录或返回 key；查询不发送推理，不回退其他凭证。关闭时完全不读取 API key。修改配置后需完全退出并重启 DSH。手动编辑 profile 的 `cordis.patch.yml` 时，覆盖块的 `id` 必须是 `subscriptions-lite`（bundle 插入的 id），不是包名 `dk-dsh-subscriptions`；否则 DSH 会忽略该块。
+默认关闭。在插件配置中设置 `opencodeGoQuota: true`，并用 `opencodeApiKeyRef` 指定凭证引用（默认 `OPENCODE_GO_API_KEY`）后，侧边栏仪表和 Models 额度区块都会列出它。功能已启用但没有可用 key 时，仅在 Models 的额度区块提示配置；订阅账号设置不增加第四张卡，`status()` 仍只返回三个 OAuth 路由。插件只解析该引用，用 key 的 SHA-256 做账号隔离，不记录或返回 key；查询不发送推理，不回退其他凭证。关闭时完全不读取 API key。修改配置后需完全退出并重启 DSH。手动编辑 profile 的 `cordis.patch.yml` 时，覆盖块的 `id` 必须是 `subscriptions-lite`（bundle 插入的 id），不是包名 `dk-dsh-subscriptions`；否则 DSH 会忽略该块。
 
 来源：[OpenAI usage 请求](https://github.com/openai/codex/blob/main/codex-rs/backend-client/src/client/rate_limit_resets.rs)、[窗口结构](https://github.com/openai/codex/blob/main/codex-rs/codex-backend-openapi-models/src/models/rate_limit_window_snapshot.rs)、[Kimi 当前结构](https://github.com/MoonshotAI/kimi-code/blob/eb2035f3cad57cc12d4d5082ec626f7f0ea5f651/packages/oauth/src/managed-usage.ts)、[Kimi 旧结构](https://github.com/MoonshotAI/kimi-cli/blob/main/src/kimi_cli/ui/shell/usage.py)、[OpenCode Go 文档](https://opencode.ai/docs/go/)。验证只使用合成凭证和模拟网络；OpenCode 端点另用现有 key 做过一次只读 GET，未在已安装 GUI 中验证显示。
 
@@ -72,7 +72,7 @@ OpenCode Go 的用量来自官方客户端使用的 `GET https://opencode.ai/zen
 
 ## 会话速度档位
 
-模型选择器旁仅显示当前速度档位，不显示额外的「Speed」标题。选择按会话、提供商、模型和凭证作用域保存，并记住每个模型最近一次的档位，供新会话继承（切换到其他模型、凭证作用域不同时不继承，显式选择正常速度会覆盖记忆）。从下一模型步骤生效，重试保持该步骤的选择。用户选择档位后直接保存，不弹出二次确认；可能增加额度或费用的说明保留在档位提示中。不修改推理强度、不切换认证方式，不向工具的辅助模型请求继承速度选择。
+模型选择器旁仅显示当前速度档位，不显示额外的「Speed」标题。选择按会话、提供商、模型和凭证作用域保存。新会话只继承相同提供商、模型和凭证作用域的最近选择，不会把一个模型的付费档带到另一个模型。从下一模型步骤生效，重试保持该步骤的选择。用户选择档位后直接保存，不弹出二次确认；可能增加额度或费用的说明保留在档位提示中。不修改推理强度、不切换认证方式，不向工具的辅助模型请求继承速度选择。
 
 - **Codex**：读取账号目录的 `service_tiers`，保留实际档位 ID、名称和说明；兼容旧 `additional_speed_tiers: ["fast"]` → `priority`。正常档位不发送 `service_tier`，不会自动应用目录中可能增加消耗的默认值。未知或下线档位不猜测替代。依据：[官方模型能力定义](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/openai_models.rs)、[速度说明](https://developers.openai.com/codex/speed/)。
 - **Grok**：文本 Responses 模型提供正常／Priority，按[官方 Priority Processing 契约](https://docs.x.ai/developers/advanced-api-usage/priority-processing.md)发送 `service_tier: "priority"`，并按[官方接口定义](https://docs.x.ai/developers/rest-api-reference/inference/chat-completions.md)兼容 `fast` 别名，不重复提供两个档位。该参数不保证进入 Grok Build 的独立 Fast 部署；实际是否获批由服务端决定。OAuth 套餐权益和仅扣订阅额度仍未验证，档位提示保留此说明，不自动付费重试或回退。
@@ -82,7 +82,7 @@ OpenCode Go 的用量来自官方客户端使用的 `GET https://opencode.ai/zen
 
 当前账号已有该模型的已验证目录时，查看或保存速度档位（包括 Fast／Priority）只等本地身份核对和存储，不等后台刷新。首次加载或更换凭证时须等当前目录；旧页面的点击不能授权新账号。保存的是偏好，不是发送许可：即使模型已准备就绪，高消耗请求也不能使用最新目录已撤销的档位。没有其他档位时，界面显示默认速度并禁用切换。
 
-通用能力由 [speed.js](<speed.js>) 的模型／请求能力解析、会话选择和请求快照组成；[speed-host.js](<speed-host.js>) 使用宿主的独立 storageDomain sidecar 保存，不写入提示词或实验性会话事件。sidecar 不随会话导出或分叉自动复制；缺少会话选择时沿用该模型最近一次选择，所以新会话与分叉会话默认沿用，切换到其他模型回到正常速度，显式选择正常速度会写回记忆。更换凭证作用域不会继承高消耗选择。前端选择是所请求的档位，不代表服务端保证达到对应速度。
+通用能力由 [speed.js](<speed.js>) 的模型／请求能力解析、会话选择和请求快照组成；[speed-host.js](<speed-host.js>) 使用宿主的独立 storageDomain sidecar 保存，不写入提示词或实验性会话事件。sidecar 不随会话导出或分叉自动复制。新会话（含分叉）首次使用某个账号的某个模型时，继承该账号、该模型最近一次的选择；没有记录则使用正常速度。之后其他会话的改动不会改变本会话的档位。显式选择正常速度也会写回该模型的记忆。更换凭证作用域不会继承高消耗选择。前端选择是所请求的档位，不代表服务端保证达到对应速度。
 
 速度存储、请求快照引用和网络清理由 Cordis effect 生命周期管理，卸载时释放后才能重新加载，避免存储域仍被占用导致速度路由 404。插件加载会等待速度模块初始化，初始化错误不再被后台子模块静默吞掉。真实 Cordis／DomainFacility／Connection 的离线回归覆盖卸载后重新注册速度路由。
 
@@ -114,7 +114,7 @@ OpenCode Go 的用量来自官方客户端使用的 `GET https://opencode.ai/zen
 
 浏览器登录之后，**DSH 后台**还要向 OpenAI 交换令牌。浏览器能访问不代表后台使用相同网络。
 
-- **自动代理（macOS）**：插件加载时读取系统已启用的手动 HTTPS 代理，自动获取地址和端口，不启动代理服务、不写入代理配置或进程环境。安装带异步作用域的连接 dispatcher：仅本插件的 OpenAI/Kimi/Grok 授权、令牌刷新、已注册的账号模型查询及模型请求走系统代理，其余请求委托安装前的 dispatcher。不会替换全局 `fetch`，避免 billion-context 等插件的 fetch 链重定向跳过代理；卸载时仅在仍拥有 dispatcher 时恢复。Codex 在自动代理启用时使用官方 SSE 传输，避免 WebSocket 绕过代理。
+- **自动代理（macOS）**：插件加载时读取系统已启用的手动 HTTPS 代理，自动获取地址和端口，不启动代理服务、不写入代理配置或进程环境。安装带异步作用域的连接 dispatcher：仅本插件的 OpenAI/Kimi/Grok 授权、令牌刷新、已注册的账号模型查询及模型请求走系统代理，其余请求委托安装前的 dispatcher。不会替换全局 `fetch`，避免 billion-context 等插件的 fetch 链重定向跳过代理；卸载时仅在仍拥有 dispatcher 时恢复。Codex 固定使用官方 SSE 传输，使每次请求都经过发送前的凭证核对；不会通过复用的 WebSocket 绕过核对或代理。
 - **显式设置优先**：存在任一非空的 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`（含小写形式）时，完全沿用 DSH 既有路由，不自动回退系统代理。自动模式也遵循 `no_proxy` / `NO_PROXY`、系统的域名排除列表和简单主机名排除设置；回环请求直连。不重试直连来掩盖代理失败。
 - **范围限制**：只自动识别手动 HTTPS 代理，不解析 PAC、自动发现或 SOCKS，也不扩展系统排除列表中的 CIDR 规则。需要这些规则时请显式配置受 DSH 支持的代理及排除项。其他系统不进行自动发现。
 - **生效时间**：完全退出并重启 DSH 后加载；之后修改系统代理地址或端口，也需要重启以重新读取。再发起一次新授权，不重复提交已失败的授权码。
@@ -127,7 +127,7 @@ OpenCode Go 的用量来自官方客户端使用的 `GET https://opencode.ai/zen
 - 只接受官方 `llm-pi-ai/<provider>` 下 `kind: grant`、`type: oauth` 的凭证；UI 和工具不返回 access/refresh token。
 - 新路由移除了 API-key 认证 handler，并禁用环境/本地文件凭证发现。没有 OAuth 就失败，**不会退到 API key 或其他厂商**。该保证覆盖本插件的三个 OAuth 路由；OpenCode Go 是独立的 quota-only 读取，不能用于推理、登录或模型目录，也不改变其他已安装插件。
 - 复用官方凭证及刷新锁。退出在同一写锁中清除共享 OAuth 的密钥，留下不含密钥的 `subscription-revoked` 标记，**也会使官方 pi-ai 对应路由退出**。该版本存储接口没有条件删除能力，保留标记可避免误删并发写入的 API key，并阻止原路由发现环境密钥。重新登录会替换标记。退出不会取消订阅，不代表远程令牌撤销，也不保证终止已发送请求或另一入口后来发起的登录。
-- 在设置界面登录、回答授权提示、刷新模型、测试模型或退出；聊天中不提供订阅账号管理工具。
+- 测试模型和退出操作绑定到打开设置卡片时的凭证。若其他入口已换号或刷新令牌，旧卡片的操作会被拒绝；刷新面板并确认当前账号后再试。聊天中不提供订阅账号管理工具。
 - HTTP 接口由 DSH Connection 认证保护；POST 额外校验同源、JSON 和专用请求头。授权尝试有 15 分钟期限，界面退出时尽力取消自己发起的尝试。
 - 当前官方授权服务收到取消时会先停止等待，但已排队的凭证保存仍可能完成。**取消不等于撤销授权**；若取消后出现凭证，请使用移除凭证操作。这是已确认的上游限制，未改动官方包。
 - 只显示脱敏错误码，不透传可能含 token 的上游异常文本。
@@ -135,7 +135,7 @@ OpenCode Go 的用量来自官方客户端使用的 `GET https://opencode.ai/zen
 
 ## 界面位置
 
-订阅账号（Model connections）和 Data tools 通过官方 `settings.models.footer` 插槽挂在 **Settings → Models** 页面底部，不再单独占用左侧 Subscriptions 设置页；两个 tab 仍可切换。订阅账号卡片只保留连接、模型和测试操作；所有额度（含 OpenCode Go）统一在左下角仪表显示。
+订阅账号（Model connections）和 Data tools 通过官方 `settings.models.footer` 插槽挂在 **Settings → Models** 页面底部，不再单独占用左侧 Subscriptions 设置页；两个 tab 仍可切换。订阅账号卡片只保留连接、模型和测试操作；独立的订阅额度区块排在账号卡片之前，左下角仪表继续提供快速查看。
 
 ## 名称变更
 
@@ -154,9 +154,12 @@ npm pack --dry-run
 [兼容性回归](<test/compatibility-runtime.test.js>) 使用所选 DSH 安装中的真实 `evaluatePluginCompatibility` 检查安装/启动门禁：范围内版本无需豁免即可通过，范围外版本仍被拒绝，同时检查 `engines.dsh` 与适配器 peer 声明。以下命令使用 macOS 桌面版的运行时执行全部离线测试（MockAgent 禁止真实厂商请求，不修改 profile 或账号凭证）：
 
 ```sh
-ELECTRON_RUN_AS_NODE=1 \
-  DSH_TEST_UNDICI='/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/undici' \
-  '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness' --test test/*.test.js
+app='/Applications/DeepSeek Harness.app/Contents'
+export ELECTRON_RUN_AS_NODE=1
+export DSH_INSTALL_DIR="$app/Resources/app.asar/dsh"
+export DSH_NODE_EXECUTABLE="$app/MacOS/DeepSeek Harness"
+DSH_TEST_UNDICI="$("$DSH_NODE_EXECUTABLE" -p "require.resolve('undici', { paths: [process.env.DSH_INSTALL_DIR] })")" \
+  "$DSH_NODE_EXECUTABLE" --test test/*.test.js
 ```
 
 原生 `fetch` 的 dispatcher 协议随 Node 版本变化；代理回归检查应使用 **DSH 实际启动的 Node 运行时**，而不只使用终端的 `node`。将 `DSH_TEST_UNDICI` 指向 DSH 配套的 Undici 目录后，运行 `--test test/network-runtime.test.js`。该检查使用 MockAgent，禁用真实网络，覆盖桌面 Node 24 协议兼容和全局 fetch 防递归补丁跳回原始 fetch 的场景；依赖不可用时默认跳过，不把跳过算作通过。

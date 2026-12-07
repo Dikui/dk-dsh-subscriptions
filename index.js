@@ -2,7 +2,7 @@ import { createRequire, findPackageJSON } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PiAiAdapter, recordKeyFor } from '@deepseek-ai/dsh-llm-pi-ai';
-import { createHttpHandler, createSubscriptions, fail, PROVIDERS, SubscriptionError, subscriptionBindings } from './core.js';
+import { createHttpHandler, createSubscriptions, currentTestAccountGuard, fail, PROVIDERS, SubscriptionError, subscriptionBindings } from './core.js';
 import { createAutoProxy } from './network.js';
 import { createAccountModels, createAccountQuota } from './models.js';
 import { accountQuotaSources, opencodeGoQuotaSource } from './quota-sources.js';
@@ -14,6 +14,22 @@ import packageInfo from './package.json' with { type: 'json' };
 
 export const name = 'dk-dsh-subscriptions';
 export const inject = ['authorization', 'credentials', 'llm', 'connection'];
+
+function bearerFrom(headers) {
+  return /^Bearer ([^\s,]+)$/i.exec((headers instanceof Headers ? headers : new Headers(headers)).get('authorization') ?? '')?.[1];
+}
+
+async function supportsGuardedTransport(piManifest) {
+  // All three native streamSimple implementations use this option projection.
+  // Older SDKs must not silently drop the per-request fetch or select a websocket.
+  try {
+    const { buildBaseOptions } = await import(new URL('./dist/api/simple-options.js', pathToFileURL(piManifest)).href);
+    const hook = () => {};
+    const options = buildBaseOptions({ contextWindow: 0, maxTokens: 1 }, { messages: [] },
+      { transport: 'sse', fetch: hook, onPayload: hook });
+    return options.fetch === hook && options.onPayload === hook && options.transport === 'sse';
+  } catch { return false; }
+}
 
 export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, opencodeGoQuota = false,
   opencodeApiKeyRef = 'OPENCODE_GO_API_KEY' } = {}) {
@@ -33,6 +49,7 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
   const { createModels } = await import(new URL('./dist/models.js', pathToFileURL(piManifest)).href);
   const { default: piPackage } = await import(pathToFileURL(piManifest).href, { with: { type: 'json' } });
   const { isAgentLoopRequest, LlmError } = await import(createRequire(adapterUrl).resolve('@deepseek-ai/dsh-llm'));
+  const canGuardTransport = await supportsGuardedTransport(piManifest);
   const catalog = builtinProviders();
   let speedSelections;
   const network = await createAutoProxy(() => createRequire(adapterUrl)('undici'));
@@ -44,10 +61,14 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
     return network.dispose();
   });
   const bindings = subscriptionBindings(ctx.credentials, catalog, recordKeyFor);
-  // Pin HTTPS SSE while automatic proxying is active; do not rely on WebSocket routing.
+  // Codex WebSockets (including reused sockets) have no request-owned send hook.
+  // Pin official HTTPS SSE so every turn reaches the same guarded fetch boundary.
   const codex = bindings.profiles().get('subscription-openai-codex');
-  if (network.enabled && codex) codex.transport = 'sse';
+  if (codex) codex.transport = 'sse';
   const accountModels = new Map(), accountQuotas = new Map();
+  const quotaVisibilityChanged = () => {
+    if (!lifetime.signal.aborted) ctx.llm.emitAdaptersUpdated();
+  };
   const readOpencodeKey = async signal => {
     if (!opencodeGoQuota) return undefined;
     signal?.throwIfAborted();
@@ -69,11 +90,11 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
     if (!bindings.profiles().has(provider.route)) continue;
     const native = catalog.find(item => item.id === provider.id);
     const quotaSource = accountQuotaSources.get(provider.id);
-    if (quotaSource) accountQuotas.set(provider.id, createAccountQuota(quotaSource({
+    if (quotaSource) accountQuotas.set(provider.id, createAccountQuota({ ...quotaSource({
       readCredential: signal => bindings.auth.credentials.read(provider.route, { signal }),
       getAuth: signal => network.run(() => authModels.getAuth(provider.route, { signal })),
       fetchCatalog: (url, options) => network.run(() => fetch(url, options)),
-    })));
+    }), onFailureVisibilityChange: quotaVisibilityChanged }));
     if (!source) {
       accountModels.set(provider.id, null);
       native.getModels = native.getAllModels = () => [];
@@ -114,7 +135,7 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
       }
       signal.throwIfAborted();
       if (catalogDisconnect(error)) {
-        // pi-ai retains only the message when the late Speed payload check fails.
+        // All preparation and send boundaries retain the host's transport retry classification.
         throw new LlmError('MODEL_CATALOG_NETWORK: network connection to the model catalog failed', 'TRANSPORT', { cause: error });
       }
       // Only LlmError keeps its classification at turn/end when prepare fails.
@@ -132,51 +153,95 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
       return info;
     }
     async *streamWithSnapshot(options, snapshot) {
+      if (!canGuardTransport) fail('MODEL_TRANSPORT_UNAVAILABLE');
       const signal = callSignal(options.signal);
-      await validateCallCatalog(options.provider, signal);
-      const models = modelsForRoute(options.provider);
-      const live = models.getModels().find(model => model.id === options.model);
-      if (!live) fail('UNKNOWN_MODEL');
-      const descriptor = this.modelOf(snapshot, options.provider, options.model);
-      // Authorize Speed from the current catalog, never the prepared snapshot.
-      // The prepared descriptor still owns reasoning, context and transport.
-      const tier = speedSelections?.capture(options, { ...live, provider: options.provider });
-      if (tier !== undefined) {
-        // A request-owned provider preserves the exact prepared descriptor and
-        // hook. Never mutate the shared profile or another concurrent request.
-        const profile = this.profileOf(snapshot, options.provider).piProvider;
-        const requestModels = createModels(bindings.auth);
-        requestModels.setProvider({ ...profile, getModels: () => [descriptor], getAllModels: () => [descriptor],
-          streamSimple: (model, context, nativeOptions) => profile.streamSimple(model, context, withSpeedPayload(nativeOptions, tier, async () => {
-            // pi-ai may have waited on attachments or rotated OAuth after entry.
-            // Before adding a billable field, fence the actual bearer and canonical tier.
-            await validateCallCatalog(options.provider, nativeOptions.signal ?? signal);
-            const grant = await bindings.auth.credentials.read(options.provider, { signal: nativeOptions.signal });
-            const bearer = nativeOptions.apiKey ?? new Headers(nativeOptions.headers).get('authorization')?.replace(/^Bearer\s+/i, '');
-            if (!grant || grant.access !== bearer || speedAccountOf(grant) !== live.speedAccount) fail('SPEED_MODEL_CHANGED');
-            const current = models.getModels().find(item => item.id === options.model);
-            if (!current || current.speedAccount !== live.speedAccount) fail('SPEED_MODEL_CHANGED');
-            if (!modelSpeed({ ...current, provider: options.provider }).tiers.some(item => item.id === tier)) fail('UNSUPPORTED_SPEED');
-          })),
-        });
-        snapshot = { ...snapshot, models: requestModels };
+      const { provider, model: id } = options;
+      const expected = currentTestAccountGuard();
+      const readGrant = signal => bindings.auth.credentials.read(provider, { signal });
+      if (expected) {
+        const grant = await readGrant(signal);
+        expected(provider, grant, grant?.access); // A panel test cannot silently start under a replacement grant.
       }
+      await validateCallCatalog(provider, signal);
+      const models = modelsForRoute(provider);
+      const activeModel = () => models.getModels().find(model => model.id === id);
+      const live = activeModel();
+      if (!live) fail('UNKNOWN_MODEL');
+      const descriptor = this.modelOf(snapshot, provider, id);
+      if (!live.speedAccount || descriptor.speedAccount !== live.speedAccount) fail('MODEL_CATALOG_CHANGED');
+      const tier = await speedSelections?.capture(options, { ...live, provider });
+      const changed = tier === undefined ? 'MODEL_CATALOG_CHANGED' : 'SPEED_MODEL_CHANGED';
+      let guardFailure;
+      const profile = this.profileOf(snapshot, provider).piProvider;
+      const requestModels = createModels(bindings.auth);
+      requestModels.setProvider({ ...profile, getModels: () => [descriptor], getAllModels: () => [descriptor],
+        streamSimple(model, context, nativeOptions) {
+          const requestSignal = nativeOptions.signal ?? signal;
+          const sdkBearer = nativeOptions.apiKey ?? bearerFrom(nativeOptions.headers);
+          const checkGrant = (grant, bearer) => {
+            expected?.(provider, grant, bearer);
+            if (!bearer || grant?.access !== bearer || speedAccountOf(grant) !== live.speedAccount) fail(changed);
+          };
+          async function authorize(bearer, send, wireHeaders) {
+            try {
+              // Reject a replaced bearer before catalog IO, then join current validation.
+              checkGrant(await readGrant(requestSignal), bearer);
+              await validateCallCatalog(provider, requestSignal);
+              const grant = await readGrant(requestSignal);
+              requestSignal.throwIfAborted();
+              checkGrant(grant, bearer);
+              // Codex chooses the inference account from the JWT, whereas its
+              // catalog GET uses the stored accountId. Both must refer to this grant.
+              if (wireHeaders && provider === 'subscription-openai-codex' && wireHeaders.get('chatgpt-account-id') !== grant.accountId) fail(changed);
+              const current = activeModel();
+              if (!models.isAuthorizedFor(grant) || current?.speedAccount !== live.speedAccount) fail(changed);
+              if (tier !== undefined && !modelSpeed({ ...current, provider }).tiers.some(item => item.id === tier)) fail('UNSUPPORTED_SPEED');
+            } catch (error) {
+              // OpenAI clients replace local fetch failures with generic connection errors.
+              // Keep our classifications; never expose a storage exception or SDK secret.
+              if (error instanceof SubscriptionError || error instanceof LlmError) guardFailure = { code: error.code, message: error.message };
+              else if (!requestSignal.aborted) guardFailure = { code: 'MODEL_CATALOG_FAILED', message: 'MODEL_CATALOG_FAILED' };
+              throw error;
+            }
+            // No intervening await between the durable grant read/check and invoking the transport.
+            return send?.();
+          }
+          const downstream = nativeOptions.fetch ?? globalThis.fetch;
+          const guarded = withSpeedPayload(nativeOptions, tier, () => authorize(sdkBearer));
+          guarded.fetch = (input, init) => {
+            // Snapshot the SDK's fully merged wire headers; do not substitute a good
+            // key for a bad Authorization header, nor re-read mutable caller headers.
+            const headers = new Headers(init?.headers ?? input?.headers);
+            return authorize(bearerFrom(headers), () => downstream(input, { ...init, headers }), headers);
+          };
+          return profile.streamSimple(model, context, guarded);
+        },
+      });
       const reasoningEffort = options.reasoningEffort ?? descriptor.defaultReasoningEffort;
-      yield* network.wrap(super.streamWithSnapshot({ ...options, ...(reasoningEffort ? { reasoningEffort } : {}), signal }, snapshot));
+      const stream = super.streamWithSnapshot({ ...options, ...(reasoningEffort ? { reasoningEffort } : {}), signal },
+        { ...snapshot, models: requestModels });
+      for await (const chunk of network.wrap(stream)) {
+        if (chunk.type === 'finish' && chunk.reason.kind === 'error' && guardFailure) {
+          yield { ...chunk, reason: { ...chunk.reason, failure: guardFailure } };
+        } else yield chunk;
+      }
     }
     async listModels(provider) {
       if (lifetime.signal.aborted) return [];
       // Only this plugin's own routes are answered here; never a native static directory.
-      if (!PROVIDERS.some(item => item.route === provider)) return [];
-      const models = modelsForRoute(provider);
+      const entry = PROVIDERS.find(item => item.route === provider);
+      if (!entry) return [];
+      const models = accountModels.get(entry.id);
+      const quota = accountQuotas.get(entry.id);
       // A supported route without a configured model source fails closed.
       if (!models) fail('MODEL_CATALOG_UNAVAILABLE');
       // The picker and the settings list are display reads: they answer from the display
       // validated for the current grant (or nothing) and never wait for an upstream refresh.
       // A cold read starts one background load that is announced through emitAdaptersUpdated.
-      const view = await models.observe();
+      // Quota gates discovery only, never resolution or a saved model's requests.
+      const view = await models.observe({ isHidden: quota?.failedForIdentity });
       if (view.failure) fail(view.failure);
-      if (view.missing) return [];
+      if (view.hidden || view.missing) return [];
       if (view.state === 'error' && view.error) fail(view.error);
       // Project the validated display directly. Reading the credential again here could
       // observe a newer grant while these descriptors still belong to the previous one.
@@ -229,7 +294,7 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
         if (!models) fail('MODEL_CATALOG_UNAVAILABLE');
         signal = callSignal(signal);
         const view = await models.observe({ signal });
-        if (view.failure || view.error || view.missing) fail(view.failure ?? view.error ?? 'MISSING_CREDENTIAL');
+        if (view.failure || view.missing || (!view.current && view.error)) fail(view.failure ?? view.error ?? 'MISSING_CREDENTIAL');
         if (!view.current) await models.ensure({ signal });
         const descriptor = (view.current ? view.models : models.getModels()).find(item => item.id === model);
         if (!descriptor) fail('UNKNOWN_MODEL');

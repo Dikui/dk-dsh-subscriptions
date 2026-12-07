@@ -33,8 +33,8 @@ test('session Speed survives native streamSimple conversion into the actual Code
     agents: { get: id => selected.has(id) ? { session: { id }, model: { current: () => selected.get(id) } } : undefined },
     storageDomain: { async open(spec) {
       assert.equal(spec.name, 'dk_subscription_speed');
-      return { table: () => ({ get: key => stored.get(key), async put(key, value) {
-        assert.match(key, /^[a-f0-9]{64}$/); spec.tables.sessions.valueSchema.parse(value); stored.set(key, value);
+      return { table: name => ({ get: key => stored.get(`${name}:${key}`), async put(key, value) {
+        assert.match(key, /^[a-f0-9]{64}$/); spec.tables[name].valueSchema.parse(value); stored.set(`${name}:${key}`, value);
       } }), close() {} };
     } },
     effect(callback) { const dispose = callback(); if (dispose) disposers.push(dispose); },
@@ -85,7 +85,7 @@ test('session Speed survives native streamSimple conversion into the actual Code
       llm: { registerAdapter: (_routes, value) => { adapter = value; }, emitAdaptersUpdated() {} }, tools: { register() {} }, get() {},
     });
     await Promise.all(injections);
-    adapter.config.profiles().get(provider).transport = 'sse';
+    assert.equal(adapter.config.profiles().get(provider).transport, 'sse', 'without automatic proxying Codex must also use the guarded transport');
     let state = await request('speed-state', 'session-a'); assert.equal(state.status, 200);
     const codexState = await state.json();
     assert.equal(codexState.source, 'model');
@@ -146,6 +146,9 @@ test('session Speed survives native streamSimple conversion into the actual Code
       .replyWithError(Object.assign(new Error('Synthetic disconnect'), { code: 'ECONNRESET' })).times(2);
     await boundary('session-a');
     assert.equal(captured.length, 0);
+    // A failed same-grant refresh leaves a display catalog, not send authority.
+    assert.equal((await request('speed-select', 'session-a', 'default', true)).status, 200);
+    assert.equal((await request('speed-select', 'session-a', 'priority', true)).status, 200);
     mock.get('https://chatgpt.com').intercept(catalogRoute).reply(200, catalog);
     // Metadata can also expire after entry, during native auth. The Fast payload
     // fence must fail before POST; only the host may spend a retry on this failure.
@@ -196,6 +199,22 @@ test('session Speed survives native streamSimple conversion into the actual Code
     const key = native.recordKeyFor('openai-codex');
     await request('speed-select', 'session-a', 'priority', true); await boundary('session-a');
     const beforeSwitch = await adapter.prepareCall(provider, model);
+    // A normal/uncharged selection still has a send fence, including a change
+    // *after* onPayload has run. The fixture hook replaces only the synthetic grant.
+    const originalGrant = records.get(key);
+    const profile = adapter.config.profiles().get(provider).piProvider, nativeStream = profile.streamSimple;
+    const changeAfterPayload = t.mock.method(profile, 'streamSimple', (model, context, options) => nativeStream(model, context, {
+      ...options, async onPayload(...args) {
+        const payload = await options.onPayload(...args);
+        records.set(key, { ...originalGrant, payload: { ...originalGrant.payload, access: 'SYNTHETIC-CHANGED' } });
+        return payload;
+      },
+    }));
+    try {
+      const chunks = await collect('session-b', beforeSwitch);
+      assert.equal(chunks.at(-1).reason.failure.code, 'SPEED_MODEL_CHANGED');
+      assert.equal(captured.length, 4);
+    } finally { changeAfterPayload.mock.restore(); records.set(key, originalGrant); }
     // The native SDK resolves OAuth lazily, after the stream's initial catalog check.
     const switchDuringAuth = t.mock.method(adapter.config, 'resolveApiKey', async (...args) => {
       records.set(key, { kind: 'grant', payload: { ...records.get(key).payload, accountId: 'SYNTHETIC-B' } });

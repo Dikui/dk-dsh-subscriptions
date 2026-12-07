@@ -21,8 +21,7 @@ function codexModels(value, baseline) {
     if (row?.visibility !== 'list' || row.supported_in_api === false) continue;
     const id = row.slug;
     if (selected.has(id)) continue;
-    const known = baseline.find(model => model.id === id);
-    const base = known ?? baseline.find(model => !/spark/i.test(model.id)) ?? baseline[0];
+    const base = template(baseline, id, { inheritTransportHints: false });
     const efforts = Array.isArray(row.supported_reasoning_levels) ? row.supported_reasoning_levels.map(item => item?.effort) : [];
     const thinkingLevelMap = Object.fromEntries(levels.map(level => [level, null]));
     for (const effort of efforts) {
@@ -40,7 +39,6 @@ function codexModels(value, baseline) {
       ...(reasoning && thinkingLevelMap[defaultEffort] != null ? { defaultReasoningEffort: defaultEffort } : {}),
       contextWindow: positive(row.context_window) ? row.context_window : positive(row.max_context_window) ? row.max_context_window : base.contextWindow,
       ...(positive(row.max_context_window) ? { maxContextWindow: row.max_context_window } : {}),
-      cost: known?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     } });
   }
   return [...selected.values()].sort((a, b) => a.priority - b.priority).map(item => item.model);
@@ -54,16 +52,18 @@ function dataRows(value) {
   if (!Array.isArray(value?.data) || value.data.length > 1000) fail('MODEL_CATALOG_INVALID');
   return value.data;
 }
-function template(baseModels, id) {
+function template(baseModels, id, { inheritTransportHints = true } = {}) {
   const known = baseModels.find(model => model.id === id);
   const base = known ?? baseModels[0];
   if (!base) fail('MODEL_CATALOG_INVALID');
-  // Unknown IDs inherit transport only, never a known model's vision, effort or cost claims.
+  // Kimi/Grok use SDK endpoint compatibility hints. Codex flags (e.g. tool search)
+  // vary by model and must never be borrowed from an unrelated SDK ID.
+  const hints = known ?? (inheritTransportHints ? base : undefined);
   return { type: 'chat', api: base.api, baseUrl: base.baseUrl, provider: base.provider,
     // Missing output limits use a local generation policy, not another model's claimed capability.
     maxTokens: known?.maxTokens ?? 16384, contextWindow: known?.contextWindow ?? 32768,
-    ...(base.compat ? { compat: { ...base.compat } } : {}),
-    ...(base.inputLimits ? { inputLimits: structuredClone(base.inputLimits) } : {}), cost: known?.cost ?? emptyCost() };
+    ...(hints?.compat ? { compat: { ...hints.compat } } : {}),
+    ...(hints?.inputLimits ? { inputLimits: structuredClone(hints.inputLimits) } : {}), cost: known?.cost ?? emptyCost() };
 }
 function kimiModels(value, baseline) {
   if (value?.has_more === true) fail('MODEL_CATALOG_INVALID'); // Never publish an incomplete page as the full catalog.
@@ -192,7 +192,7 @@ function modelTransport(signal = AbortSignal.timeout(10000), beforeRetry) {
 // shared catalog flight owns official OAuth refresh as well as metadata HTTP.
 export function remoteSource({ endpoint, normalize, scope = 'account', headers = () => ({}), errorPrefix = 'MODEL_CATALOG' }) {
   return ({ baseModels, clientVersion, readCredential, getAuth, fetchCatalog }) => ({
-    scope,
+    scope, identityForGrant: fingerprint,
     async readIdentity(signal) { return fingerprint(await readCredential(signal)); },
     async resolveIdentity(signal) {
       if (!fingerprint(await readCredential(signal))) return undefined;

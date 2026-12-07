@@ -195,7 +195,7 @@ test('registered subscription routes use the same remote catalogs and native OAu
       llm, connection: { fetch: { register({ fetch }) { settingsFetch = fetch; } } },
       ...(host && { tools: host.ctx.tools, inject: (...args) => host.ctx.inject(...args) }),
     }, config);
-    adapter.config.profiles().get('subscription-openai-codex').transport = 'sse';
+    assert.equal(adapter.config.profiles().get('subscription-openai-codex').transport, 'sse', 'Codex cannot skip the final HTTP grant check via WebSocket');
     async function settings(body, expectedStatus = 200) {
       const response = await settingsFetch(new Request('http://dsh.internal/api/subscriptions-lite', body && {
         method: 'POST', headers: { 'content-type': 'application/json', 'x-subscriptions-lite': '1' }, body: JSON.stringify(body),
@@ -203,7 +203,12 @@ test('registered subscription routes use the same remote catalogs and native OAu
       assert.equal(response.status, expectedStatus);
       return response.json();
     }
-    return { adapter, records, saved, settings, events,
+    async function panelScope(provider) {
+      const response = await settingsFetch(new Request('http://dsh.internal/api/subscriptions-lite?quota=0'));
+      assert.equal(response.status, 200);
+      return (await response.json()).providers.find(p => p.id === provider).viewScope;
+    }
+    return { adapter, records, saved, settings, events, llm, panelScope,
       unload: () => Promise.all(dispose.slice(registered).map(close => close())) };
   }
   async function chatHost(options) {
@@ -501,6 +506,40 @@ test('registered subscription routes use the same remote catalogs and native OAu
       assert.equal(calls().length, 2); assert.deepEqual(inferenceCalls(), []);
       agent.assertNoPendingInterceptors();
     });
+    // medium/regression — the picker hides failed quotas without disabling the selected model.
+    await t.test('a quota failure hides Kimi models until a successful refresh', async t => {
+      agent.clearCallHistory();
+      const { id, route, model } = vendors[1];
+      metadata(id);
+      const picker = await mount({ ids: [id] });
+      t.after(() => picker.unload());
+      const refresh = (status = 200) => picker.settings({ action: 'quota', provider: id }, status);
+      const usage = body => agent.get('https://api.kimi.com').intercept({ method: 'GET', path: '/coding/v1/usages',
+        headers: { authorization: `Bearer ${accessFor(id)}` } }).reply(200, body);
+      await waitForWarmup(0, 2, 'picker metadata');
+      assert.ok((await picker.adapter.listModels(route)).some(item => item.id === model));
+      usage({ usages: {} });
+      const beforeFailure = picker.events.length;
+      assert.equal((await refresh(400)).error, 'QUOTA_INVALID');
+      assert.deepEqual(await picker.adapter.listModels(route), []);
+      assert.ok(picker.events.length > beforeFailure, 'the host must invalidate the visible menu');
+      assert.equal((await picker.adapter.resolveModel(route, model)).id, model);
+      assert.equal((await picker.adapter.prepareCall(route, model)).model.id, model);
+      assert.ok((await picker.settings()).providers.find(item => item.id === id).models.some(item => item.id === model));
+
+      const started = Promise.withResolvers(), release = Promise.withResolvers();
+      usage(async () => { started.resolve(); await release.promise; return { usages: { limit_5h: { used_ratio: 0.25 } } }; });
+      const beforeRecovery = picker.events.length;
+      const recovering = refresh();
+      try {
+        await within(started.promise, 1000, 'the quota retry did not start');
+        assert.deepEqual(await within(picker.adapter.listModels(route), 500, 'the menu waited for a quota retry'), []);
+      } finally { release.resolve(); await recovering; }
+      assert.ok(picker.events.length > beforeRecovery, 'the host must discover the restored menu');
+      assert.ok((await picker.adapter.listModels(route)).some(item => item.id === model));
+      assert.deepEqual(inferenceCalls(), []);
+      agent.assertNoPendingInterceptors();
+    });
     await t.test('K3.1 exposes remote high defaults and low/high/max only in both resolve and prepare', async () => {
       for (const model of ['k3.1-pro', 'k3.1-pro-highspeed']) {
         const resolved = await runtime.adapter.resolveModel('subscription-kimi-coding', model);
@@ -543,6 +582,52 @@ test('registered subscription routes use the same remote catalogs and native OAu
       metadata(vendor.id);
       assert.deepEqual(await runtime.settings({ action: 'models', provider: vendor.id }), { ok: true });
       agent.assertNoPendingInterceptors();
+    });
+    // medium/regression — after the SDK has resolved OAuth and run payload hooks,
+    // changing the grant must block even a plain, unmarked stream with no Speed host.
+    for (const vendor of vendors) await t.test(`${vendor.id}: replacing the bearer after payload creation sends no inference`, async t => {
+      agent.clearCallHistory();
+      const { route, id } = vendor, key = native.recordKeyFor(id), prior = runtime.records.get(key);
+      const profile = runtime.adapter.config.profiles().get(route).piProvider, stream = profile.streamSimple;
+      t.after(() => runtime.records.set(key, prior));
+      t.mock.method(profile, 'streamSimple', (model, context, options) => stream(model, context, { ...options,
+        async onPayload(...args) {
+          const payload = await options.onPayload?.(...args);
+          // Same account, same listed model, but the bearer about to leave is no longer current.
+          runtime.records.set(key, { ...prior, payload: { ...prior.payload, access: accessFor(id, '-REPLACED') } });
+          return payload;
+        },
+      }));
+      const chunks = await Array.fromAsync(runtime.adapter.stream(optionsFor(vendor)));
+      assert.deepEqual(inferenceCalls(), [], 'no attempt, including a fallback with the ambient paid key');
+      assert.equal(chunks.at(-1)?.reason.failure?.code, 'MODEL_CATALOG_CHANGED');
+    });
+    for (const vendor of vendors.slice(1)) await t.test(`${vendor.id}: the actual Authorization header must match even with a valid SDK apiKey`, async t => {
+      agent.clearCallHistory();
+      const profile = runtime.adapter.config.profiles().get(vendor.route).piProvider, stream = profile.streamSimple;
+      t.mock.method(profile, 'streamSimple', (model, context, options) => stream(model, context, { ...options,
+        headers: { ...options.headers, authorization: 'Bearer SYNTHETIC-SUBSTITUTED' },
+      }));
+      const chunks = await Array.fromAsync(runtime.adapter.stream(optionsFor(vendor)));
+      assert.deepEqual(inferenceCalls(), []);
+      assert.equal(chunks.at(-1)?.reason.failure?.code, 'MODEL_CATALOG_CHANGED');
+    });
+    await t.test('Codex cannot send a catalog validated for an account other than its SDK wire account', async () => {
+      const [codex] = vendors;
+      metadata(codex.id);
+      const fresh = await mount({ ids: [codex.id] });
+      await fresh.adapter.prepareCall(codex.route, codex.model);
+      const key = native.recordKeyFor(codex.id), grant = fresh.records.get(key);
+      // Same access JWT (whose native ChatGPT account header will still say A),
+      // but a replaced accountId selects a different account's model directory.
+      fresh.records.set(key, { ...grant, payload: { ...grant.payload, accountId: 'SYNTHETIC-OTHER' } });
+      agent.get('https://chatgpt.com').intercept({ method: 'GET', path: /^\/backend-api\/codex\/models\?/,
+        headers: { 'chatgpt-account-id': 'SYNTHETIC-OTHER' } }).reply(200, { models: [codexRow(codex.model, 100000)] });
+      const prepared = await fresh.adapter.prepareCall(codex.route, codex.model);
+      agent.clearCallHistory();
+      const chunks = await Array.fromAsync(prepared.stream(optionsFor(codex)));
+      assert.deepEqual(inferenceCalls(), []);
+      assert.equal(chunks.at(-1)?.reason.failure?.code, 'MODEL_CATALOG_CHANGED');
     });
     await t.test('K3.1 refuses explicit off before any native HTTP request', async () => {
       const before = calls().length;
@@ -687,7 +772,7 @@ test('registered subscription routes use the same remote catalogs and native OAu
       assert.equal(calls().length, 2);
       if (interrupt === 'caller abort') controller.abort(reason);
       else if (interrupt === 'unload') await isolated.unload();
-      else await isolated.settings({ action: 'logout', provider: id });
+      else await isolated.settings({ action: 'logout', provider: id, viewScope: await isolated.panelScope(id) });
       if (interrupt === 'logout') await failed;
       else await within(failed, 500, 'cancellation must interrupt the backoff');
       assert.equal(calls().length, 2, 'no new GET or inference without a live caller and grant');
@@ -763,7 +848,8 @@ test('registered subscription routes use the same remote catalogs and native OAu
         await assert.rejects(isolated.adapter.resolveModel(vendor.route, vendor.model), { code: 'MISSING_CREDENTIAL' });
         await assert.rejects(isolated.adapter.prepareCall(vendor.route, vendor.model), { code: 'MISSING_CREDENTIAL' });
         await assert.rejects(Array.fromAsync(isolated.adapter.stream(optionsFor(vendor))), { code: 'MISSING_CREDENTIAL' });
-        assert.equal((await isolated.settings({ action: 'test', provider: vendor.id, model: vendor.model }, 400)).error, 'MISSING_CREDENTIAL');
+        assert.equal((await isolated.settings({ action: 'test', provider: vendor.id, model: vendor.model,
+          viewScope: await isolated.panelScope(vendor.id) }, 400)).error, 'ACCOUNT_CHANGED');
       }
       assert.deepEqual(calls(), []);
     });
@@ -873,11 +959,37 @@ test('registered subscription routes use the same remote catalogs and native OAu
         headers: { authorization: `Bearer ${accessFor('xai')}` } })
         .reply(status, { error: { message: 'SYNTHETIC-SECRET SYNTHETIC-CALLER-PAID upstream diagnostic' } },
           { headers: { 'content-type': 'application/json' } });
-      assert.deepEqual(await runtime.settings({ action: 'test', provider: 'xai', model: vendors[2].model }, 400), {
+      assert.deepEqual(await runtime.settings({ action: 'test', provider: 'xai', model: vendors[2].model, viewScope: await runtime.panelScope('xai') }, 400), {
         error: 'TEST_FAILED', message: 'The subscription operation did not complete. Check authorization and retry.',
       });
       assert.deepEqual(calls(), [['POST', 'https://api.x.ai', '/v1/responses']]);
       agent.assertNoPendingInterceptors();
+    });
+    // medium/regression — only the settings click binds grant A before adapter entry. B lists
+    // the very same model, so rechecking the catalog alone would bill the wrong account.
+    await t.test('a confirmed settings test cannot follow a replacement grant into the adapter', async t => {
+      agent.clearCallHistory();
+      const vendor = vendors[2], access = accessFor(vendor.id, '-B');
+      metadata(vendor.id);
+      const isolated = await mount({ ids: [vendor.id] });
+      t.after(() => isolated.unload());
+      const card = (await isolated.settings()).providers.find(p => p.id === vendor.id);
+      metadata(vendor.id, { access }); // B also lists the requested model; a catalog allowlist alone is insufficient.
+      const { stream } = isolated.llm;
+      let switched = false;
+      t.mock.method(isolated.llm, 'stream', request => {
+        switched = true;
+        const record = isolated.records.get(native.recordKeyFor(vendor.id));
+        isolated.records.set(native.recordKeyFor(vendor.id), { ...record, payload: { ...record.payload, access, refresh: 'SYNTHETIC-B' } });
+        return stream(request);
+      });
+      const response = await isolated.settings({ action: 'test', provider: vendor.id, model: vendor.model, viewScope: card.viewScope }, 400);
+      assert.equal(switched, true, 'the account changed after the panel authorized the original grant');
+      assert.equal(response.error, 'ACCOUNT_CHANGED');
+      assert.deepEqual(inferenceCalls(), [], 'no inference request for either account');
+      const replacement = (await isolated.settings()).providers.find(p => p.id === vendor.id);
+      assert.notEqual(replacement.viewScope, card.viewScope);
+      assert.ok(replacement.models.some(m => m.id === vendor.model));
     });
     // medium/regression — a Codex answer was truncated; the host's retry then lost the catalog.
     // Drive the agent loop's two attempts through the shipped adapter. MockAgent supplies every byte.

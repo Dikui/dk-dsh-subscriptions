@@ -12,7 +12,8 @@ const row = (slug, extra = {}) => ({ slug, display_name: slug.toUpperCase(), vis
   supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'max' }], default_reasoning_level: 'low', ...extra });
 const baseModels = [{ id: 'static-spark', name: 'Static Spark', provider: 'openai-codex',
   api: 'openai-codex-responses', baseUrl: 'https://chatgpt.com/backend-api', input: ['text', 'image'],
-  contextWindow: 100000, maxTokens: 16000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }];
+  contextWindow: 100000, maxTokens: 16000, compat: { supportsToolSearch: true },
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }];
 function fixture(fetchCatalog = async () => Response.json({ models: [row('account-model')] })) {
   let credential = { type: 'oauth', access: 'ACCESS-SECRET', accountId: 'ACCOUNT-SECRET', expires: Date.now() + 3600000 };
   const calls = [];
@@ -36,7 +37,7 @@ test('account discovery replaces the baseline and accepts new server model ids',
   assert.deepEqual(list.map(model => model.id), ['fresh-model', 'later']);
   assert.equal(list[0].name, 'Actual Account Name');
   assert.equal(list[0].api, 'openai-codex-responses');
-  assert.equal(list[0].maxTokens, 16000);
+  assert.equal(list[0].maxTokens, 16384);
   assert.deepEqual(list[0].input, ['text', 'image']);
   assert.equal(list[0].thinkingLevelMap.high, 'high');
   assert.equal(list[0].thinkingLevelMap.max, 'max');
@@ -48,6 +49,39 @@ test('account discovery replaces the baseline and accepts new server model ids',
   assert.equal(f.calls[0].options.headers.authorization, 'Bearer ACCESS-SECRET');
   assert.equal(f.calls[0].options.headers['chatgpt-account-id'], 'ACCOUNT-SECRET');
   assert.equal(new URL(f.calls[0].url).searchParams.get('client_version'), '1.1.0');
+});
+
+test('a native send may use only a fresh, settled catalog owned by its exact grant', async t => {
+  const started = Promise.withResolvers(), release = Promise.withResolvers(); let loads = 0;
+  const f = fixture(async () => {
+    if (++loads === 2) { started.resolve(); await release.promise; }
+    return Response.json({ models: [row('synthetic-model')] });
+  });
+  const grant = f.getCredential();
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  await f.models.ensure();
+  assert.equal(f.models.isAuthorizedFor(grant), true);
+  assert.equal(f.models.isAuthorizedFor({ ...grant, refresh: 'replaced' }), false);
+  const updating = f.models.ensure({ force: true }); await started.promise;
+  assert.equal(f.models.isAuthorizedFor(grant), false);
+  release.resolve(); await updating;
+  assert.equal(f.models.isAuthorizedFor(grant), true);
+  t.mock.timers.tick(60000);
+  assert.equal(f.models.isAuthorizedFor(grant), false);
+  assert.equal(loads, 2, 'a final check never starts another request');
+});
+
+// small/regression — the catalog's missing limits must not be borrowed from a different SDK ID.
+// The fixture substitutes in-memory OAuth and a synthetic vendor directory.
+test('Codex uses local limits for unknown IDs and SDK limits only for an exact match', async () => {
+  const f = fixture(async () => Response.json({ models: [
+    row('unknown-model', { context_window: undefined }),
+    row('static-spark', { context_window: undefined }),
+  ] }));
+  await f.models.ensure();
+  assert.deepEqual(f.models.getModels().map(({ id, contextWindow, maxTokens, compat }) => [id, contextWindow, maxTokens, compat]), [
+    ['unknown-model', 32768, 16384, undefined], ['static-spark', 100000, 16000, { supportsToolSearch: true }],
+  ]);
 });
 
 test('catalog failure clears old names instead of falling back to static models', async () => {
