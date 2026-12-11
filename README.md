@@ -72,10 +72,10 @@ OpenCode Go 的用量来自官方客户端使用的 `GET https://opencode.ai/zen
 
 ## 会话速度档位
 
-模型选择器旁仅显示当前速度档位，不显示额外的「Speed」标题。选择按会话、提供商、模型和凭证作用域保存。新会话只继承相同提供商、模型和凭证作用域的最近选择，不会把一个模型的付费档带到另一个模型。从下一模型步骤生效，重试保持该步骤的选择。用户选择档位后直接保存，不弹出二次确认；可能增加额度或费用的说明保留在档位提示中。不修改推理强度、不切换认证方式，不向工具的辅助模型请求继承速度选择。
+模型选择器旁仅显示当前速度档位，不显示额外的「Speed」标题。选择按会话、提供商、模型和凭证作用域保存。新会话只继承相同提供商、模型和凭证作用域的最近选择，不会把一个模型的付费档带到另一个模型。从下一模型步骤生效，重试保持该步骤的选择。用户选择档位后直接保存，不弹出二次确认；可能增加额度或费用的说明只在文档和设置页中，选择器只显示档位。不修改推理强度、不切换认证方式，不向工具的辅助模型请求继承速度选择。
 
 - **Codex**：读取账号目录的 `service_tiers`，保留实际档位 ID、名称和说明；兼容旧 `additional_speed_tiers: ["fast"]` → `priority`。正常档位不发送 `service_tier`，不会自动应用目录中可能增加消耗的默认值。未知或下线档位不猜测替代。依据：[官方模型能力定义](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/openai_models.rs)、[速度说明](https://developers.openai.com/codex/speed/)。
-- **Grok**：文本 Responses 模型提供正常／Priority，按[官方 Priority Processing 契约](https://docs.x.ai/developers/advanced-api-usage/priority-processing.md)发送 `service_tier: "priority"`，并按[官方接口定义](https://docs.x.ai/developers/rest-api-reference/inference/chat-completions.md)兼容 `fast` 别名，不重复提供两个档位。该参数不保证进入 Grok Build 的独立 Fast 部署；实际是否获批由服务端决定。OAuth 套餐权益和仅扣订阅额度仍未验证，档位提示保留此说明，不自动付费重试或回退。
+- **Grok**：文本 Responses 模型提供正常／Priority，按[官方 Priority Processing 契约](https://docs.x.ai/developers/advanced-api-usage/priority-processing.md)发送 `service_tier: "priority"`，并按[官方接口定义](https://docs.x.ai/developers/rest-api-reference/inference/chat-completions.md)兼容 `fast` 别名，不重复提供两个档位。该参数不保证进入 Grok Build 的独立 Fast 部署；实际是否获批由服务端决定。OAuth 套餐权益和仅扣订阅额度仍未验证；费用与权益说明只在文档和设置页中，选择器只显示档位，不自动付费重试或回退。
 - **Kimi 等未声明速度能力的模型**：始终使用默认速度，不发送速度参数；已有保存值也不能启用不存在的档位。不根据模型 ID 推导速度，不提供模型切换。
 
 所有模型共用一条能力解析路线：**模型声明 → 有明确提供商／接口／模型类型适用范围的接口能力 → 默认速度**。两种来源都经过同一套档位校验、去重和别名归一化；别名只在声明它的能力内有效，有冲突时拒绝匹配，不因接口协议名相同就推断支持。模型显式声明空列表或仅默认时，不再继承接口级的额外档位。选择、保存、历史值读取和请求快照共用规范档位 ID，`fast` 与 `priority` 不会因别名关系变成两个选项。解析本身不发起推理请求、不消耗推理 token。

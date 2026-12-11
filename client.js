@@ -7,10 +7,8 @@ window.__ModuleLoader__.load({
     const messages = {
       en: {
         title: 'Subscriptions', intro: 'Manage subscription accounts and data tools used by model access.', navigation: 'Subscription pages', modelsPage: 'Model connections', toolsPage: 'Data tools',
-        speed: 'Speed', speedNormal: 'Normal', speedDefaultOnly: 'Default only · this model has no verified switchable speed tiers',
+        speed: 'Speed', speedNormal: 'Normal',
         speedLoading: 'Loading speed…', speedError: 'Speed unavailable · retry', speedSaving: 'Saving speed…',
-        speedCost: 'May use more quota or incur extra charges.',
-        speedGrokCost: 'Extra charges may apply. OAuth entitlement and subscription-only billing are unverified.',
         speedStale: 'The saved speed is no longer supported. Select Normal before continuing.',
         speedChanged: 'The selected model changed. Reload Speed and try again.',
         close: 'Close', loading: 'Loading subscriptions…', retry: 'Retry', connect: 'Connect', reconnect: 'Reconnect', cancel: 'Cancel authorization', logout: 'Remove credential',
@@ -73,10 +71,8 @@ window.__ModuleLoader__.load({
       },
       zh: {
         title: 'Subscriptions', intro: '管理订阅账号和模型访问使用的数据工具。', navigation: '订阅管理子页', modelsPage: '模型接入', toolsPage: '数据工具',
-        speed: 'Speed', speedNormal: '正常', speedDefaultOnly: '仅默认速度 · 此模型没有已验证的可切换速度档位',
+        speed: 'Speed', speedNormal: '正常',
         speedLoading: '正在加载速度…', speedError: '速度不可用 · 重试', speedSaving: '正在保存速度…',
-        speedCost: '可能增加额度消耗或产生额外费用。',
-        speedGrokCost: '可能产生额外费用。OAuth 套餐权益及是否仅扣订阅额度尚未验证。',
         speedStale: '已保存的速度不再受支持，请先选择正常档位再继续。',
         speedChanged: '所选模型已变化，请重新加载速度后重试。',
         close: '关闭', loading: '正在加载订阅…', retry: '重试', connect: '连接', reconnect: '重新连接', cancel: '取消授权', logout: '移除凭证',
@@ -545,10 +541,6 @@ window.__ModuleLoader__.load({
           const currentSpeed = speed && speed.sessionId === sessionId && speed.provider === provider && speed.model === model ? speed : null;
           if (!supported) return null;
           const label = tier => tier.id === 'default' && tier.name === 'Normal' ? t('speedNormal') : tier.name;
-          // The native picker exposes these labels before authorization, including on touch and keyboard.
-          const cost = currentSpeed?.tiers.some(tier => tier.id !== 'default')
-            ? t(provider === 'subscription-xai' ? 'speedGrokCost' : 'speedCost') : null;
-          const optionLabel = tier => tier.id === 'default' ? label(tier) : `${label(tier)} · ${cost}`;
           async function choose(tier) {
             if (busy || saving.current || (tier === currentSpeed.selected && !currentSpeed.stale)) return;
             saving.current = true;
@@ -571,9 +563,6 @@ window.__ModuleLoader__.load({
               .sl-speed-value{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
               .sl-speed-chevron{flex:none;width:14px;height:14px;color:var(--dsw-alias-label-caption);pointer-events:none}
               .sl-speed-control select{position:absolute;inset:0;box-sizing:border-box;width:100%;min-width:0;max-width:none;height:100%;margin:0;padding:0;border:0;opacity:0;cursor:pointer;font:inherit}
-              .sl-speed-cost{display:none;position:absolute;bottom:100%;inset-inline-end:0;z-index:1100;box-sizing:border-box;width:max-content;max-width:min(240px,70vw);padding:6px 8px;border:1px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm,4px);background:var(--dsw-specific-menu,var(--dsw-alias-bg-layer-1));color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.5;white-space:normal}
-              .sl-speed-control:focus-within .sl-speed-cost{display:block}
-              @media(hover:hover){.sl-speed-control:hover .sl-speed-cost{display:block}}
               .sl-speed-control:has(select:disabled){color:var(--dsw-alias-label-caption)}
               .sl-speed-control:has(select:focus-visible){box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary))}
               .sl-speed button{font:inherit;color:inherit;background:transparent;border:0;border-radius:var(--dsw-radius-sm,4px);height:28px;padding:0 8px;cursor:pointer}
@@ -587,13 +576,11 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'sl-speed-value', 'aria-hidden': true }, label(currentSpeed.tiers.find(tier => tier.id === currentSpeed.selected))),
                   currentSpeed.tiers.length > 1 && h('svg', { className: 'sl-speed-chevron', viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
                     h('path', { d: 'm6 9 6 6 6-6', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' })),
-                  cost && h('span', { id: `${id}-cost`, className: 'sl-speed-cost', role: 'tooltip' }, cost),
-                  h('select', { id, 'aria-label': t('speed'), 'aria-describedby': cost ? `${id}-cost` : undefined, value: currentSpeed.selected,
+                  h('select', { id, 'aria-label': t('speed'), value: currentSpeed.selected,
                     disabled: busy || state.pending !== null || currentSpeed.tiers.length < 2,
-                    title: currentSpeed.stale ? t('speedStale') : currentSpeed.tiers.find(tier => tier.id === currentSpeed.selected)?.description
-                      ?? (currentSpeed.tiers.length < 2 ? t('speedDefaultOnly') : undefined),
+                    title: currentSpeed.stale ? t('speedStale') : undefined,
                     onChange: event => choose(event.target.value),
-                  }, currentSpeed.tiers.map(tier => h('option', { key: tier.id, value: tier.id }, optionLabel(tier))))),
+                  }, currentSpeed.tiers.map(tier => h('option', { key: tier.id, value: tier.id }, label(tier))))),
                 currentSpeed.stale && h('button', { type: 'button', disabled: busy, title: t('speedStale'), onClick: () => choose('default') }, t('speedNormal'))));
         }
         function Panel({ close, embedded = close === undefined }) {

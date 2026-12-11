@@ -20,8 +20,8 @@ function fixture() {
       if (input.action === 'speed-select') saved.set(key, input.tier);
       return Response.json({ sessionId: input.sessionId, provider: input.provider, model: input.model,
         selected: saved.get(key) ?? 'default', stale: false, viewScope: 'synthetic-view',
-        tiers: input.model === 'tiered-model' ? [{ id: 'default', name: 'Normal' }, { id: 'priority', name: 'Fast' }, { id: 'ultrafast', name: 'Ultrafast' }]
-          : input.provider === 'subscription-xai' ? [{ id: 'default', name: 'Normal' }, { id: 'priority', name: 'Priority' }]
+        tiers: input.model === 'tiered-model' ? [{ id: 'default', name: 'Normal' }, { id: 'priority', name: 'Fast', description: 'Increased usage' }, { id: 'ultrafast', name: 'Ultrafast', description: 'Lowest latency' }]
+          : input.provider === 'subscription-xai' ? [{ id: 'default', name: 'Normal' }, { id: 'priority', name: 'Priority', description: 'Extra charges may apply. OAuth entitlement is unverified.' }]
             : [{ id: 'default', name: 'Normal' }],
       });
     },
@@ -69,8 +69,8 @@ test('selecting Fast or Ultrafast saves directly without a confirmation popup', 
   }
 });
 
-// small/regression — native option text is available before selection without relying on hover/title or a popup.
-test('non-default offers disclose cost before choosing in the native keyboard/touch menu', async () => {
+// small/regression — the Speed picker names the tier only; cost guidance lives in the README/settings.
+test('non-default options show only the tier name without cost hints or tooltips', async () => {
   for (const language of ['en', 'zh']) {
     for (const [provider, model] of [['subscription-xai', 'grok-model'], ['subscription-openai-codex', 'tiered-model']]) {
       const server = fixture(); server.setModel(provider, model);
@@ -78,18 +78,16 @@ test('non-default offers disclose cost before choosing in the native keyboard/to
       try {
         const select = panel.nodes().find(node => node.type === 'select');
         assert.equal(select.props.value, 'default');
-        const descriptionId = select.props['aria-describedby'];
-        assert.ok(descriptionId, 'the focused control describes costs before an arrow key can change the selection');
-        const hint = panel.nodes().find(node => node.props.id === descriptionId);
-        assert.match(panel.text(hint), language === 'en' ? /extra charges/i : /额外费用/);
-        for (const option of select.props.children.filter(option => option.props.value !== 'default')) {
-          assert.match(panel.text(option), language === 'en' ? /extra charges/i : /额外费用/);
-          if (provider === 'subscription-xai') {
-            assert.match(panel.text(option), /^Priority/);
-            assert.match(panel.text(option), language === 'en' ? /OAuth.*subscription-only billing.*unverified/i : /OAuth.*仅扣订阅额度.*未验证/);
-          }
+        assert.equal(select.props['aria-describedby'], undefined, 'the control no longer references a cost bubble');
+        assert.equal(select.props.title, undefined, 'the control title no longer repeats tier descriptions');
+        assert.equal(panel.nodes().some(node => node.props.role === 'tooltip'), false, 'no cost bubble is rendered');
+        const names = provider === 'subscription-xai' ? ['Priority'] : ['Fast', 'Ultrafast'];
+        assert.deepEqual(select.props.children.map(option => panel.text(option)), [language === 'en' ? 'Normal' : '正常', ...names],
+          'each option is exactly the tier name');
+        for (const option of select.props.children) {
+          assert.equal(panel.text(option).includes('·'), false, 'no description is appended to the tier name');
+          assert.doesNotMatch(panel.text(option), language === 'en' ? /extra charges/i : /额外费用/);
         }
-        assert.equal(panel.text(select.props.children[0]), language === 'en' ? 'Normal' : '正常');
         assert.equal(server.calls.some(call => call.action === 'speed-select'), false);
       } finally { panel.dispose(); }
     }
@@ -112,6 +110,7 @@ test('default-only models retain a visible speed indicator without offering inve
         assert.equal(select.props.disabled, true);
         assert.equal(select.props.children.length, 1);
         assert.equal(select.props['aria-describedby'], undefined, 'no cost warning when the model offers no paid tier');
+        assert.equal(select.props.title, undefined, 'default-only models no longer explain themselves in the title');
         assert.equal(panel.nodes().some(node => node.props.role === 'tooltip'), false);
         assert.equal(select.props.value, 'default');
         assert.equal(panel.nodes().some(node => node.props.className === 'sl-speed-chevron'), false);
@@ -119,6 +118,26 @@ test('default-only models retain a visible speed indicator without offering inve
         assert.equal(server.calls.some(call => call.action === 'speed-select'), false);
       } finally { panel.dispose(); }
     }
+  }
+});
+
+// small/spec — a stale saved tier is an error state, so its title and Normal recovery stay.
+test('a stale saved speed keeps its error title and Normal recovery without cost hints', async () => {
+  for (const language of ['en', 'zh']) {
+    const server = fixture();
+    const panel = await panelHarness({ ...server, language, fetch: async (path, options) => {
+      const data = await (await server.fetch(path, options)).json();
+      return Response.json({ ...data, stale: true });
+    } });
+    try {
+      const select = panel.nodes().find(node => node.type === 'select');
+      assert.equal(select.props.title, language === 'en' ? 'The saved speed is no longer supported. Select Normal before continuing.'
+        : '已保存的速度不再受支持，请先选择正常档位再继续。');
+      assert.equal(select.props['aria-describedby'], undefined);
+      assert.equal(panel.nodes().some(node => node.props.role === 'tooltip'), false);
+      const normal = panel.nodes().find(node => node.type === 'button' && panel.text(node) === (language === 'en' ? 'Normal' : '正常'));
+      assert.ok(normal, 'stale state offers the Normal recovery action');
+    } finally { panel.dispose(); }
   }
 });
 
