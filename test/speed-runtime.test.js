@@ -130,7 +130,7 @@ test('session Speed survives native streamSimple conversion into the actual Code
       const bytes = Buffer.from(await new Response(body).arrayBuffer());
       const decoded = new Headers(headers).get('content-encoding') === 'zstd' ? zstdDecompressSync(bytes) : bytes;
       captured.push(JSON.parse(decoded.toString('utf8'))); return response('ok');
-    }, { headers: { 'content-type': 'text/event-stream' } }).times(4);
+    }, { headers: { 'content-type': 'text/event-stream' } }).times(5);
     async function collect(sessionId, prepared) {
       const options = { provider, model, sessionId, maxTokens: 16, reasoningEffort: 'high',
         messages: [{ role: 'user', content: [{ type: 'text', text: 'Synthetic' }] }] };
@@ -181,6 +181,11 @@ test('session Speed survives native streamSimple conversion into the actual Code
     assert.equal(captured[2].service_tier, 'priority');
     await boundary('session-a'); await stream('session-a');
     assert.equal(captured[3].service_tier, 'ultrafast');
+    const review = Object.freeze({ provider, model, sessionId: 'session-a', purpose: 'auto-review', temperature: 0,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Synthetic review' }] }] });
+    await Array.fromAsync(listeners.get('llm/stream')(review, () => adapter.stream(review)));
+    assert.equal(captured.length, 5);
+    assert.equal(Object.hasOwn(captured[4], 'temperature'), false, 'Codex rejects even temperature zero');
     state = await request('speed-state', 'session-a'); assert.equal((await state.json()).selected, 'ultrafast');
     // A prepared call keeps its reasoning/context, not authority for a removed tier.
     const beforeRemoval = await adapter.prepareCall(provider, model);
@@ -193,7 +198,7 @@ test('session Speed survives native streamSimple conversion into the actual Code
     const obsolete = assert.rejects(stream('session-a', beforeRemoval), { code: 'UNSUPPORTED_SPEED' });
     try {
       await local(revalidating.promise.then(() => true), 'strict stream');
-      assert.equal(captured.length, 4);
+      assert.equal(captured.length, 5);
     } finally { removed.resolve(); }
     await obsolete;
     await assert.rejects(boundary('session-a'), { code: 'UNSUPPORTED_SPEED' });
@@ -218,7 +223,7 @@ test('session Speed survives native streamSimple conversion into the actual Code
     try {
       const chunks = await collect('session-b', beforeSwitch);
       assert.equal(chunks.at(-1).reason.failure.code, 'SPEED_MODEL_CHANGED');
-      assert.equal(captured.length, 4);
+      assert.equal(captured.length, 5);
     } finally { changeAfterPayload.mock.restore(); records.set(key, originalGrant); }
     // The native SDK resolves OAuth lazily, after the stream's initial catalog check.
     const switchDuringAuth = t.mock.method(adapter.config, 'resolveApiKey', async (...args) => {
@@ -228,7 +233,7 @@ test('session Speed survives native streamSimple conversion into the actual Code
     mock.get('https://chatgpt.com').intercept(catalogRoute).reply(200, catalog);
     try { await assert.rejects(stream('session-a', beforeSwitch), /SPEED_MODEL_CHANGED/); }
     finally { switchDuringAuth.mock.restore(); }
-    assert.equal(captured.length, 4);
+    assert.equal(captured.length, 5);
     assert.equal((await request('speed-select', 'session-a', 'fast', true, accountAView)).status, 400);
     const bView = await (await request('speed-state', 'session-a')).json();
     assert.equal(bView.selected, 'default');
@@ -248,7 +253,7 @@ test('session Speed survives native streamSimple conversion into the actual Code
     }
     records.delete(key);
     assert.equal((await (await request('speed-state', 'session-a')).json()).error, 'MISSING_CREDENTIAL');
-    assert.equal(captured.length, 4);
+    assert.equal(captured.length, 5);
     const crossOrigin = await routes.get('/api/subscriptions-lite/speed')(new Request('http://dsh.internal/api/subscriptions-lite/speed', {
       method: 'POST', headers: { origin: 'https://evil.example', 'content-type': 'application/json', 'x-subscriptions-lite': '1' }, body: '{}',
     }));
@@ -275,10 +280,11 @@ test('session Speed survives native streamSimple conversion into the actual Code
     mock.get('https://api.x.ai').intercept({ method: 'POST', path: '/v1/responses' }).reply(200, async ({ body }) => {
       grokBody = JSON.parse(await new Response(body).text()); return response('ok');
     }, { headers: { 'content-type': 'text/event-stream' } });
-    const grokOptions = markAgentLoopRequest({ provider: grokProvider, model: grokModel, sessionId: 'session-b', maxTokens: 16,
+    const grokOptions = markAgentLoopRequest({ provider: grokProvider, model: grokModel, sessionId: 'session-b', maxTokens: 16, temperature: 0,
       messages: [{ role: 'user', content: [{ type: 'text', text: 'Synthetic' }] }] });
     await Array.fromAsync(listeners.get('llm/stream')(grokOptions, () => adapter.stream({ ...grokOptions })));
     assert.equal(grokBody.service_tier, 'priority');
+    assert.equal(grokBody.temperature, 0);
     assert.equal(grokBody.model, grokModel);
     // No capability keeps the original default request, regardless of a model
     // name or a stale sidecar choice. This is not a model-switching mechanism.

@@ -224,8 +224,10 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
         },
       });
       const reasoningEffort = options.reasoningEffort ?? descriptor.defaultReasoningEffort;
-      const stream = super.streamWithSnapshot({ ...options, ...(reasoningEffort ? { reasoningEffort } : {}), signal },
-        { ...snapshot, models: requestModels });
+      const requestOptions = { ...options, ...(reasoningEffort ? { reasoningEffort } : {}), signal };
+      // Codex Responses rejects temperature, including the zero sent by DSH Auto review.
+      if (provider === 'subscription-openai-codex') delete requestOptions.temperature;
+      const stream = super.streamWithSnapshot(requestOptions, { ...snapshot, models: requestModels });
       for await (const chunk of network.wrap(stream)) {
         if (chunk.type === 'finish' && chunk.reason.kind === 'error' && guardFailure) {
           yield { ...chunk, reason: { ...chunk.reason, failure: guardFailure } };
