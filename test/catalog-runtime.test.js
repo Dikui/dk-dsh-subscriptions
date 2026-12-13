@@ -295,6 +295,16 @@ test('registered subscription routes use the same remote catalogs and native OAu
       assert.doesNotMatch(JSON.stringify(status), /SYNTHETIC-|REMOTE-PAID|untrusted\.invalid/);
       assert.equal(calls().length, before, 'metadata is cached for 60 seconds, including settings/status reads');
     });
+    // Regression: DSH 0.3 rejected retained images with INVALID_ATTACHMENT_REF.
+    await t.test('subscription routes allocate a valid per-image target for retained screenshots', t => {
+      if (!runtime.adapter.imageRequestTarget) return t.skip('Host predates image request targets');
+      for (const { route, model } of vendors) {
+        const target = runtime.adapter.imageRequestTarget(route, model, { width: 2558, height: 1639 });
+        // 20 MiB base64 shared by 20 images leaves 768 KiB raw per image.
+        assert.equal(target.maxImageBytes, 786432, route);
+        assert.equal(target.imageTargetBytes, 786432, route);
+      }
+    });
     await t.test('an expired same-account catalog still opens and selects at once while it refreshes once in the background', async t => {
       agent.clearCallHistory();
       metadata('kimi-coding');

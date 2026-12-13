@@ -91,7 +91,9 @@ export function subscriptionBindings(credentials, catalog, keyFor) {
       },
       modelErrors: new Map(), configuredMaxTokens: new Map(),
       streamIdleTimeoutMs: 300000, maxRequestImageBytes: 20971520,
-      requestImagePixelBudget: 4194304, requestImageMaxBytes: 1048576,
+      // Direct PiAiAdapter profiles bypass DSH's defaults and option-name mapping.
+      requestImagePixelBudget: 4194304, requestImageBudgetCount: 20,
+      maxImageBytes: 1048576, requestImageMaxBytes: 1048576, // DSH 0.3 and legacy adapters
     });
   }
   return {
