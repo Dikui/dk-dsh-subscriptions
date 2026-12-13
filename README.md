@@ -38,7 +38,7 @@ Grok 复用已安装官方 SDK 的设备码登录、令牌刷新和 Responses �
 
 OpenCode Go 的用量来自官方客户端使用的 `GET https://opencode.ai/zen/go/v1/usage`：Console API key 直接作为 Bearer，不需要 workspace/org header，返回 `rolling`、`weekly`、`monthly` 三个百分比窗口。该端点来自官方客户端实现，不是公开文档承诺的稳定接口；变更时只影响额度显示，不影响推理。
 
-默认关闭。在插件配置中设置 `opencodeGoQuota: true`，并用 `opencodeApiKeyRef` 指定凭证引用（默认 `OPENCODE_GO_API_KEY`）后，侧边栏仪表和 Models 额度区块都会列出它。功能已启用但没有可用 key 时，仅在 Models 的额度区块提示配置；订阅账号设置不增加第四张卡，`status()` 仍只返回三个 OAuth 路由。插件只解析该引用，用 key 的 SHA-256 做账号隔离，不记录或返回 key；查询不发送推理，不回退其他凭证。关闭时完全不读取 API key。修改配置后需完全退出并重启 DSH。手动编辑 profile 的 `cordis.patch.yml` 时，覆盖块的 `id` 必须是 `subscriptions-lite`（bundle 插入的 id），不是包名 `dk-dsh-subscriptions`；否则 DSH 会忽略该块。
+默认关闭。在插件配置中设置 `opencodeGoQuota: true`，并用 `opencodeApiKeyRef` 指定凭证引用（默认 `OPENCODE_GO_API_KEY`）后，侧边栏仪表和 Models 额度区块都会列出它。功能已启用但没有可用 key 时，仅在 Models 的额度区块提示配置；订阅账号设置不增加第四张卡，`status()` 仍只返回三个 OAuth 路由。插件只解析该引用，用 key 的 SHA-256 做账号隔离，不记录或返回 key；查询不发送推理，不回退其他凭证。关闭时完全不读取 API key。修改配置后需完全退出并重启 DSH。手动编辑 profile 的 `cordis.patch.yml` 时，覆盖块的 `id` 必须是 `dk-dsh-subscriptions`（bundle 插入的 id，与包名一致）；否则 DSH 会忽略该块。0.0.17 起实例 id 由 `subscriptions-lite` 改为 `dk-dsh-subscriptions`，旧 id 的覆盖块会失效。
 
 来源：[OpenAI usage 请求](https://github.com/openai/codex/blob/main/codex-rs/backend-client/src/client/rate_limit_resets.rs)、[窗口结构](https://github.com/openai/codex/blob/main/codex-rs/codex-backend-openapi-models/src/models/rate_limit_window_snapshot.rs)、[Kimi 当前结构](https://github.com/MoonshotAI/kimi-code/blob/eb2035f3cad57cc12d4d5082ec626f7f0ea5f651/packages/oauth/src/managed-usage.ts)、[Kimi 旧结构](https://github.com/MoonshotAI/kimi-cli/blob/main/src/kimi_cli/ui/shell/usage.py)、[OpenCode Go 文档](https://opencode.ai/docs/go/)。验证只使用合成凭证和模拟网络；OpenCode 端点另用现有 key 做过一次只读 GET，未在已安装 GUI 中验证显示。
 
@@ -139,7 +139,7 @@ OpenCode Go 的用量来自官方客户端使用的 `GET https://opencode.ai/zen
 
 ## 名称变更
 
-界面显示名称为 `Subscriptions`；项目、包名和 GitHub 仓库现为 `dk-dsh-subscriptions`（[Dikui/dk-dsh-subscriptions](https://github.com/Dikui/dk-dsh-subscriptions)），此前为 `dk-subscriptions`。改名不迁移或删除 OAuth 凭证，不改变模型路由、数据工具名称或计费方式；内部插件 id `subscriptions-lite`、HTTP 路径 `/api/subscriptions-lite`、请求头 `x-subscriptions-lite` 和 CSS 前缀保留兼容名称，以免影响已有调用。目录名变化后，已安装的本地链接需在插件管理器中重新安装。
+界面显示名称为 `Subscriptions`；项目、包名和 GitHub 仓库现为 `dk-dsh-subscriptions`（[Dikui/dk-dsh-subscriptions](https://github.com/Dikui/dk-dsh-subscriptions)），此前为 `dk-subscriptions`。改名不迁移或删除 OAuth 凭证，不改变模型路由、数据工具名称或计费方式；实例 id 自 0.0.17 起为 `dk-dsh-subscriptions`，HTTP 路径 `/api/subscriptions-lite`、请求头 `x-subscriptions-lite` 和 CSS 前缀 `.subscriptions-lite` 保留兼容名称，以免影响已有调用。目录名变化后，已安装的本地链接需在插件管理器中重新安装。
 
 ## 开发与验证
 

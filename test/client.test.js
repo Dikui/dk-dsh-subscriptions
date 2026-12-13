@@ -42,6 +42,7 @@ test('package, bundle and host use the client module name', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(pkg.name, declaration.id);
   assert.ok(readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8').includes(`name: '${pkg.name}'`));
+  assert.ok(readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8').includes(`id: ${pkg.name}`));
   assert.ok(readFileSync(new URL('../index.js', import.meta.url), 'utf8').includes(`export const name = '${pkg.name}';`));
 });
 test('authorization links enforce exact HTTPS vendor hosts', () => {
