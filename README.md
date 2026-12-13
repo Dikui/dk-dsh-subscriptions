@@ -26,7 +26,7 @@ Grok 复用已安装官方 SDK 的设备码登录、令牌刷新和 Responses �
 4. 三个厂商均在已登录启动、授权完成及读取模型列表时自动同步；60 秒内复用缓存，后续访问自动重查。也可点击 **刷新模型目录 · 不发送推理请求** 强制更新。新模型无需手工添加或等待 SDK 名单更新。另行点击模型测试并确认后才会发送很短的编码问题，**消耗额度；Grok 还可能额外收费**。
 5. 主会话的模型选择器使用上表的独立路由。已有其他插件的路由保持不变。
 
-插件声明的 DSH 和官方适配器 `@deepseek-ai/dsh-llm-pi-ai` 版本范围均为 `0.2.1-rc.5 || >=0.2.2-rc.1 <0.3.0`。通过安装门禁不代表范围内每个版本都经过运行验证；本次离线回归使用 DSH 桌面版 0.2.2-rc.5。若内置推理 SDK 不支持单次请求的发送前核对，插件会拒绝推理（`MODEL_TRANSPORT_UNAVAILABLE`），不会绕过核对；账号设置和模型目录仍可使用。更新本地 bundle 后需完全退出并重启 DSH；若安装的是打包副本而非本目录链接，先通过插件管理器重新安装新版。
+0.0.16 起插件声明的 DSH 和官方适配器 `@deepseek-ai/dsh-llm-pi-ai` 版本范围均为 `0.2.1-rc.5 || >=0.2.2-rc.1 <0.3.0 || >=0.3.0-rc.1 <0.4.0`。0.3.0 的适配器不再导出 `recordKeyFor`，插件改用 `@deepseek-ai/dsh-credentials` 的 `credentialKey` 生成同一记录键（`llm-pi-ai/<provider>`），并声明该包为 peer。通过安装门禁不代表范围内每个版本都经过运行验证；本次离线回归使用 DSH 桌面版 0.3.0-rc.1。若内置推理 SDK 不支持单次请求的发送前核对，插件会拒绝推理（`MODEL_TRANSPORT_UNAVAILABLE`），不会绕过核对；账号设置和模型目录仍可使用。更新本地 bundle 后需完全退出并重启 DSH；若安装的是打包副本而非本目录链接，先通过插件管理器重新安装新版。
 
 ## 订阅额度
 
@@ -46,7 +46,7 @@ OpenCode Go 的用量来自官方客户端使用的 `GET https://opencode.ai/zen
 
 在 **设置 → 模型 → Subscriptions → 数据工具** 查看状态和费用说明。两个开关独立：启用后，聊天只列出对应的技能摘要，不预载查询工具。模型可用 `skill` 加载，用户也可在消息首行输入 `/kimi-datasource` 或 `/grok-x-search`。成功加载后，相应工具从当前会话的下一模型步骤起可用；普通提及、失败的加载、新会话或 fork 不会继承激活。加载本身不请求厂商，也不表示用户同意收费。
 
-查询能力要求 DSH 的技能服务和按步骤筛选工具的能力（已声明的版本中为 0.2.2-rc.1 至 rc.3）。在 0.2.1-rc.5 或缺少相应服务的宿主上，即使已配置开关，也不会发布这两项技能或工具，设置显示未启用；订阅账号设置、HTTP 和三个模型路由不因此停用。
+查询能力要求 DSH 的技能服务和按步骤筛选工具的能力（`tools.resolve` 与 `register` 的 `when` 选项，0.2.2 系列提供）。DSH 0.3.0 移除了这两个接口，因此在 0.3.0 上即使已配置开关，也不会发布这两项技能或工具，设置显示未启用；0.2.1-rc.5 或缺少相应服务的宿主同样如此。订阅账号设置、HTTP 和三个模型路由不因此停用。
 
 ### Kimi 数据工具
 
@@ -164,7 +164,7 @@ DSH_TEST_UNDICI="$("$DSH_NODE_EXECUTABLE" -p "require.resolve('undici', { paths:
 
 原生 `fetch` 的 dispatcher 协议随 Node 版本变化；代理回归检查应使用 **DSH 实际启动的 Node 运行时**，而不只使用终端的 `node`。将 `DSH_TEST_UNDICI` 指向 DSH 配套的 Undici 目录后，运行 `--test test/network-runtime.test.js`。该检查使用 MockAgent，禁用真实网络，覆盖桌面 Node 24 协议兼容和全局 fetch 防递归补丁跳回原始 fetch 的场景；依赖不可用时默认跳过，不把跳过算作通过。
 
-用上述桌面运行时执行 `--test test/vendor-skills-runtime.test.js test/catalog-runtime.test.js`，可通过真实的 `SkillRegistry` 与 `ToolsService.resolve` 验证开关组合、同会话的下一步激活、失败与同名覆盖，以及新会话隔离。
+用上述桌面运行时执行 `--test test/vendor-skills-runtime.test.js test/catalog-runtime.test.js`，可通过真实的 `SkillRegistry` 与 `ToolsService.resolve` 验证开关组合、同会话的下一步激活、失败与同名覆盖，以及新会话隔离。在移除 `resolve` 的宿主（如 0.3.0）上，这些用例按“无按步骤筛选”跳过，与设置显示未启用一致。
 
 同样设置 `DSH_TEST_UNDICI` 后运行 `--test test/catalog-runtime.test.js`，可检查真实官方适配器的账号模型列表、主路由解析和 prepared-call 元数据冻结；这部分元数据检查的推理传输用立即停止的替身。Grok 部分则通过 MockAgent 验证原生 OAuth 刷新、Responses SSE 和短测试：缺失 OAuth 或存有 API key 时，即使存在环境/调用方密钥也不发送请求；401/403/429 只返回脱敏失败，不重试或付费回退。检查通过公开插件入口注册适配器，凭证仅存在于内存，所有 HTTP 均被模拟且禁止外连，不查询真实账户、不消耗推理额度。
 

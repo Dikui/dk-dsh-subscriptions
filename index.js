@@ -1,7 +1,8 @@
 import { createRequire, findPackageJSON } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { PiAiAdapter, recordKeyFor } from '@deepseek-ai/dsh-llm-pi-ai';
+import { credentialKey } from '@deepseek-ai/dsh-credentials';
+import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai';
 import { createHttpHandler, createSubscriptions, currentTestAccountGuard, fail, PROVIDERS, SubscriptionError, subscriptionBindings } from './core.js';
 import { createAutoProxy } from './network.js';
 import { createAccountModels, createAccountQuota } from './models.js';
@@ -14,6 +15,11 @@ import packageInfo from './package.json' with { type: 'json' };
 
 export const name = 'dk-dsh-subscriptions';
 export const inject = ['authorization', 'credentials', 'llm', 'connection'];
+
+// DSH 0.3.0 stopped re-exporting the adapter's record-key helper; the key is
+// the adapter's public record scope joined with the provider id.
+const RECORD_SCOPE = 'llm-pi-ai';
+const recordKeyFor = (providerId) => credentialKey(RECORD_SCOPE, providerId);
 
 function bearerFrom(headers) {
   return /^Bearer ([^\s,]+)$/i.exec((headers instanceof Headers ? headers : new Headers(headers)).get('authorization') ?? '')?.[1];

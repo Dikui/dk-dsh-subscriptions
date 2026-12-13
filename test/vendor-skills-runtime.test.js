@@ -19,6 +19,7 @@ test('vendor skill admission follows live skill events, not prose, history or sa
 }, async t => {
   const host = await vendorSkillHost(createRequire(adapterEntry));
   t.after(host.close);
+  if (!host.supportsConditions) return t.skip('host has no step-time conditional admission; vendor skills stay disabled');
   const never = () => assert.fail('Loading a skill must not touch the vendor or attachments');
   await registerVendorSkills(host.ctx, { kimiDatasource: true, grokXSearch: true, version: 'test',
     adapterUrl: pathToFileURL(adapterEntry),

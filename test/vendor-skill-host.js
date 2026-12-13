@@ -29,5 +29,7 @@ export async function vendorSkillHost(hostRequire, { legacy = false, withAgents 
   const slashLoad = (session, skill, source = { kind: 'skill-invocation', form: 'instructions', name: skill.name }) => {
     ctx.emit('session/event', session, { type: 'user/message', data: { source, content: [{ type: 'text', text: renderSkillContent(skill) }] } });
   };
-  return { ctx, sessionAgent, step, nextTools, modelLoad, slashLoad, close: () => ctx.fiber.dispose() };
+  return { ctx, sessionAgent, step, nextTools, modelLoad, slashLoad,
+    supportsConditions: typeof ctx.tools.resolve === 'function',
+    close: () => ctx.fiber.dispose() };
 }

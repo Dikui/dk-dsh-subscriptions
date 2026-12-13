@@ -6,11 +6,12 @@ import { zstdDecompressSync } from 'node:zlib';
 import { vendorSkillHost } from './vendor-skill-host.js';
 
 const require = module.createRequire(import.meta.url);
-let undici, adapterEntry;
+let undici, adapterEntry, credentialsEntry;
 try {
   const selected = require.resolve(process.env.DSH_TEST_UNDICI ?? 'undici');
   undici = require(selected);
   adapterEntry = module.createRequire(selected).resolve('@deepseek-ai/dsh-llm-pi-ai');
+  credentialsEntry = module.createRequire(adapterEntry).resolve('@deepseek-ai/dsh-credentials');
 } catch (error) { if (process.env.DSH_TEST_UNDICI) throw error; }
 
 const vendors = [
@@ -81,8 +82,9 @@ test('registered subscription routes use the same remote catalogs and native OAu
   agent.disableNetConnect();
   undici.setGlobalDispatcher(agent);
   const hooks = module.registerHooks({ resolve(specifier, context, next) {
-    return specifier === '@deepseek-ai/dsh-llm-pi-ai'
-      ? { url: pathToFileURL(adapterEntry).href, shortCircuit: true } : next(specifier, context);
+    if (specifier === '@deepseek-ai/dsh-llm-pi-ai') return { url: pathToFileURL(adapterEntry).href, shortCircuit: true };
+    if (specifier === '@deepseek-ai/dsh-credentials') return { url: pathToFileURL(credentialsEntry).href, shortCircuit: true };
+    return next(specifier, context);
   } });
   const dispose = [];
   const exec = { signal: new AbortController().signal };
@@ -93,7 +95,7 @@ test('registered subscription routes use the same remote catalogs and native OAu
   const accessFor = (id, suffix = '') => id === 'openai-codex'
     ? ['SYNTHETIC', Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'SYNTHETIC-ACCOUNT' } })).toString('base64url'), `SYNTHETIC${suffix}`].join('.')
     : `SYNTHETIC-${id}${suffix}`;
-  let native;
+  let native, recordKeyOf;
   function metadata(id, { access = accessFor(id), context, effort = 'high', only = false, status = 200 } = {}) {
     const headers = { authorization: `Bearer ${access}` };
     if (id === 'openai-codex') {
@@ -156,7 +158,7 @@ test('registered subscription routes use the same remote catalogs and native OAu
     const records = new Map(), saved = [];
     const registered = dispose.length;
     let adapter, settingsFetch;
-    for (const id of ids) records.set(native.recordKeyFor(id), { kind: 'grant', payload: {
+    for (const id of ids) records.set(recordKeyOf(id), { kind: 'grant', payload: {
       type: 'oauth', access: accessFor(id), refresh: `SYNTHETIC-REFRESH-${id}`,
       ...(id === 'openai-codex' ? { accountId: 'SYNTHETIC-ACCOUNT' } : {}), expires: expired ? 0 : Date.now() + 3600000,
     } });
@@ -234,12 +236,15 @@ test('registered subscription routes use the same remote catalogs and native OAu
   }
   try {
     native = await import(pathToFileURL(adapterEntry).href);
+    const { credentialKey } = await import(pathToFileURL(credentialsEntry).href);
+    recordKeyOf = (providerId) => credentialKey('llm-pi-ai', providerId);
     // small/spec — vendor skill opt-in matrix, observed at the actual catalog and step boundary.
     for (const [kimiDatasource, grokXSearch, names] of [
       [false, false, []], [true, false, ['kimi-datasource']], [false, true, ['grok-x-search']],
       [true, true, ['grok-x-search', 'kimi-datasource']],
-    ]) await t.test(`skill catalog reflects Kimi=${kimiDatasource}, Grok=${grokXSearch} without admitting tools`, async () => {
+    ]) await t.test(`skill catalog reflects Kimi=${kimiDatasource}, Grok=${grokXSearch} without admitting tools`, async t => {
       const host = await chatHost();
+      if (!host.supportsConditions) return t.skip('host has no step-time conditional admission; vendor skills stay disabled');
       const { settings } = await mount({ host, config: { kimiDatasource, grokXSearch } });
       assert.deepEqual((await host.ctx.skills.list()).map(skill => skill.name), names);
       assert.deepEqual([...(await host.nextTools(host.sessionAgent('new'))).keys()], []);
@@ -364,7 +369,7 @@ test('registered subscription routes use the same remote catalogs and native OAu
       const route = 'subscription-kimi-coding';
       assert.deepEqual((await swapped.adapter.listModels(route)).map(model => model.id), ['k3.1-pro', 'k3.1-pro-highspeed']);
       const otherAccess = accessFor('kimi-coding', '-OTHER');
-      swapped.records.set(native.recordKeyFor('kimi-coding'), { kind: 'grant', payload: {
+      swapped.records.set(recordKeyOf('kimi-coding'), { kind: 'grant', payload: {
         type: 'oauth', access: otherAccess, refresh: 'SYNTHETIC-OTHER-REFRESH', expires: Date.now() + 3600000,
       } });
       const release = Promise.withResolvers();
@@ -442,7 +447,7 @@ test('registered subscription routes use the same remote catalogs and native OAu
       const rotating = await mount({ ids: ['kimi-coding'] });
       await waitForWarmup(0, 2, 'Kimi catalog');
       const route = 'subscription-kimi-coding';
-      const key = native.recordKeyFor('kimi-coding');
+      const key = recordKeyOf('kimi-coding');
       const previous = rotating.records.get(key), rotated = accessFor('kimi-coding', '-ROTATED');
       assert.deepEqual((await rotating.adapter.listModels(route)).map(model => model.id), ['k3.1-pro', 'k3.1-pro-highspeed']);
       // Expire the grant so the official resolver rotates it, persisting the new access
@@ -587,7 +592,7 @@ test('registered subscription routes use the same remote catalogs and native OAu
     // changing the grant must block even a plain, unmarked stream with no Speed host.
     for (const vendor of vendors) await t.test(`${vendor.id}: replacing the bearer after payload creation sends no inference`, async t => {
       agent.clearCallHistory();
-      const { route, id } = vendor, key = native.recordKeyFor(id), prior = runtime.records.get(key);
+      const { route, id } = vendor, key = recordKeyOf(id), prior = runtime.records.get(key);
       const profile = runtime.adapter.config.profiles().get(route).piProvider, stream = profile.streamSimple;
       t.after(() => runtime.records.set(key, prior));
       t.mock.method(profile, 'streamSimple', (model, context, options) => stream(model, context, { ...options,
@@ -617,7 +622,7 @@ test('registered subscription routes use the same remote catalogs and native OAu
       metadata(codex.id);
       const fresh = await mount({ ids: [codex.id] });
       await fresh.adapter.prepareCall(codex.route, codex.model);
-      const key = native.recordKeyFor(codex.id), grant = fresh.records.get(key);
+      const key = recordKeyOf(codex.id), grant = fresh.records.get(key);
       // Same access JWT (whose native ChatGPT account header will still say A),
       // but a replaced accountId selects a different account's model directory.
       fresh.records.set(key, { ...grant, payload: { ...grant.payload, accountId: 'SYNTHETIC-OTHER' } });
@@ -758,7 +763,7 @@ test('registered subscription routes use the same remote catalogs and native OAu
       t.after(() => isolated.unload());
       await isolated.settings(); // settle the empty startup warmup before introducing a credential
       agent.clearCallHistory();
-      isolated.records.set(native.recordKeyFor(id), { kind: 'grant', payload: {
+      isolated.records.set(recordKeyOf(id), { kind: 'grant', payload: {
         type: 'oauth', access: accessFor(id), refresh: 'SYNTHETIC', expires: Date.now() + 3600000,
       } });
       disconnectKimi(2);
@@ -842,8 +847,8 @@ test('registered subscription routes use the same remote catalogs and native OAu
       agent.clearCallHistory();
       const isolated = await mount();
       for (const vendor of vendors) for (const record of [undefined, { kind: 'api-key', key: 'SYNTHETIC-STORED-PAID' }]) {
-        if (record) isolated.records.set(native.recordKeyFor(vendor.id), record);
-        else isolated.records.delete(native.recordKeyFor(vendor.id));
+        if (record) isolated.records.set(recordKeyOf(vendor.id), record);
+        else isolated.records.delete(recordKeyOf(vendor.id));
         assert.deepEqual(await isolated.adapter.listModels(vendor.route), []);
         await assert.rejects(isolated.adapter.resolveModel(vendor.route, vendor.model), { code: 'MISSING_CREDENTIAL' });
         await assert.rejects(isolated.adapter.prepareCall(vendor.route, vendor.model), { code: 'MISSING_CREDENTIAL' });
@@ -868,7 +873,7 @@ test('registered subscription routes use the same remote catalogs and native OAu
       const refreshed = await mount({ ids: vendors.map(vendor => vendor.id), expired: true });
       await waitForWarmup(0, 9, 'expired OAuth grants');
       for (const vendor of vendors) {
-        const record = refreshed.records.get(native.recordKeyFor(vendor.id));
+        const record = refreshed.records.get(recordKeyOf(vendor.id));
         assert.equal(record.payload.access, accessFor(vendor.id, '-ROTATED'));
         assert.equal(record.payload.refresh, `SYNTHETIC-ROTATED-REFRESH-${vendor.id}`);
         assert.ok(record.payload.expires > Date.now());
@@ -894,12 +899,13 @@ test('registered subscription routes use the same remote catalogs and native OAu
       }
       assert.deepEqual(calls(), []);
     });
-    await t.test('Datasource opt-in status permits metadata GETs but never probes paid tools or model inference', async () => {
+    await t.test('Datasource opt-in status permits metadata GETs but never probes paid tools or model inference', async t => {
       agent.clearCallHistory();
+      const host = await chatHost(), caller = host.sessionAgent('kimi');
+      if (!host.supportsConditions) return t.skip('host has no step-time conditional admission; vendor skills stay disabled');
       const { apply } = await import('../index.js');
       await assert.rejects(apply({}, { kimiDatasource: 'true' }), /kimiDatasource must be a boolean/);
       metadata('kimi-coding');
-      const host = await chatHost(), caller = host.sessionAgent('kimi');
       const enabled = await mount({ host, ids: ['kimi-coding'], config: { kimiDatasource: true } });
       await waitForWarmup(0, 2, 'Kimi datasource');
       const state = await enabled.settings();
@@ -918,15 +924,16 @@ test('registered subscription routes use the same remote catalogs and native OAu
       assert.deepEqual(inferenceCalls(), [['POST', 'https://api.kimi.com', '/coding/v1/tools']]);
       agent.assertNoPendingInterceptors();
     });
-    await t.test('X Search opt-in refreshes OAuth for metadata but sends an X-only request only on explicit execution', async () => {
+    await t.test('X Search opt-in refreshes OAuth for metadata but sends an X-only request only on explicit execution', async t => {
       agent.clearCallHistory();
+      const host = await chatHost(), caller = host.sessionAgent('grok');
+      if (!host.supportsConditions) return t.skip('host has no step-time conditional admission; vendor skills stay disabled');
       const { apply } = await import('../index.js');
       await assert.rejects(apply({}, { grokXSearch: 'true' }), /grokXSearch must be a boolean/);
       agent.get('https://auth.x.ai').intercept({ method: 'POST', path: '/oauth2/token' }).reply(200, {
         access_token: accessFor('xai', '-ROTATED'), refresh_token: 'SYNTHETIC-SEARCH-ROTATED-REFRESH', expires_in: 3600,
       }, { headers: { 'content-type': 'application/json' } });
       metadata('xai', { access: accessFor('xai', '-ROTATED') });
-      const host = await chatHost(), caller = host.sessionAgent('grok');
       const enabled = await mount({ host, ids: ['xai'], expired: true, config: { grokXSearch: true } });
       await waitForWarmup(0, 3, 'xAI OAuth and metadata');
       assert.deepEqual((await enabled.settings()).vendorTools.grokXSearch, { enabled: true, reason: null });
@@ -979,8 +986,8 @@ test('registered subscription routes use the same remote catalogs and native OAu
       let switched = false;
       t.mock.method(isolated.llm, 'stream', request => {
         switched = true;
-        const record = isolated.records.get(native.recordKeyFor(vendor.id));
-        isolated.records.set(native.recordKeyFor(vendor.id), { ...record, payload: { ...record.payload, access, refresh: 'SYNTHETIC-B' } });
+        const record = isolated.records.get(recordKeyOf(vendor.id));
+        isolated.records.set(recordKeyOf(vendor.id), { ...record, payload: { ...record.payload, access, refresh: 'SYNTHETIC-B' } });
         return stream(request);
       });
       const response = await isolated.settings({ action: 'test', provider: vendor.id, model: vendor.model, viewScope: card.viewScope }, 400);

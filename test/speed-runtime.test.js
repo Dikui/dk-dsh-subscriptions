@@ -5,11 +5,12 @@ import { pathToFileURL } from 'node:url';
 import { zstdDecompressSync } from 'node:zlib';
 
 const require = module.createRequire(import.meta.url);
-let undici, adapterEntry;
+let undici, adapterEntry, credentialsEntry;
 try {
   const selected = require.resolve(process.env.DSH_TEST_UNDICI ?? 'undici');
   undici = require(selected);
   adapterEntry = module.createRequire(selected).resolve('@deepseek-ai/dsh-llm-pi-ai');
+  credentialsEntry = module.createRequire(adapterEntry).resolve('@deepseek-ai/dsh-credentials');
 } catch (error) { if (process.env.DSH_TEST_UNDICI) throw error; }
 
 // small/regression — user-requested per-model Speed. Real public plugin + shipped adapter/SDK;
@@ -21,7 +22,9 @@ test('session Speed survives native streamSimple conversion into the actual Code
   process.env.HTTPS_PROXY = 'http://synthetic-proxy.invalid:80';
   const mock = new undici.MockAgent(); mock.disableNetConnect(); undici.setGlobalDispatcher(mock);
   const hooks = module.registerHooks({ resolve(specifier, context, next) {
-    return specifier === '@deepseek-ai/dsh-llm-pi-ai' ? { url: pathToFileURL(adapterEntry).href, shortCircuit: true } : next(specifier, context);
+    if (specifier === '@deepseek-ai/dsh-llm-pi-ai') return { url: pathToFileURL(adapterEntry).href, shortCircuit: true };
+    if (specifier === '@deepseek-ai/dsh-credentials') return { url: pathToFileURL(credentialsEntry).href, shortCircuit: true };
+    return next(specifier, context);
   } });
   const disposers = [], listeners = new Map(), routes = new Map(), records = new Map(), stored = new Map(), injections = [];
   let adapter;
@@ -68,9 +71,11 @@ test('session Speed survives native streamSimple conversion into the actual Code
   try {
     const native = await import(pathToFileURL(adapterEntry).href);
     const hostRequire = module.createRequire(adapterEntry);
+    const { credentialKey } = await import(pathToFileURL(credentialsEntry).href);
+    const recordKeyOf = (providerId) => credentialKey('llm-pi-ai', providerId);
     const { markAgentLoopRequest } = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href);
     const { apply } = await import('../index.js');
-    records.set(native.recordKeyFor('openai-codex'), { kind: 'grant', payload: { type: 'oauth', access: token, refresh: 'SYNTHETIC-REFRESH', accountId, expires: Date.now() + 3600000 } });
+    records.set(recordKeyOf('openai-codex'), { kind: 'grant', payload: { type: 'oauth', access: token, refresh: 'SYNTHETIC-REFRESH', accountId, expires: Date.now() + 3600000 } });
     const catalogRoute = { method: 'GET', path: /^\/backend-api\/codex\/models\?/ };
     const catalog = { models: [{
       slug: model, display_name: 'Tiered Model', visibility: 'list', supported_in_api: true,
@@ -196,7 +201,7 @@ test('session Speed survives native streamSimple conversion into the actual Code
     assert.equal((await request('speed-select', 'session-a', 'ultrafast', true)).status, 400);
     // Account B has the same model and offers Fast. A click from A's open page is not B's consent.
     const accountAView = views.get('session-a');
-    const key = native.recordKeyFor('openai-codex');
+    const key = recordKeyOf('openai-codex');
     await request('speed-select', 'session-a', 'priority', true); await boundary('session-a');
     const beforeSwitch = await adapter.prepareCall(provider, model);
     // A normal/uncharged selection still has a send fence, including a change
@@ -251,7 +256,7 @@ test('session Speed survives native streamSimple conversion into the actual Code
     // xAI's documented priority scheduling shares the same per-session UI and
     // payload path, but never claims subscription entitlement or Build Fast.
     const grokProvider = 'subscription-xai';
-    records.set(native.recordKeyFor('xai'), { kind: 'grant', payload: { type: 'oauth', access: 'SYNTHETIC-GROK', expires: Date.now() + 3600000 } });
+    records.set(recordKeyOf('xai'), { kind: 'grant', payload: { type: 'oauth', access: 'SYNTHETIC-GROK', expires: Date.now() + 3600000 } });
     mock.get('https://api.x.ai').intercept({ method: 'GET', path: '/v1/models' }).reply(200, { data: [{ id: 'grok-4.7', context_length: 500000 }] });
     mock.get('https://api.x.ai').intercept({ method: 'GET', path: '/v1/language-models' }).reply(200, {
       models: [{ id: 'grok-4.7', input_modalities: ['text', 'image'], output_modalities: ['text'] }],
@@ -279,7 +284,7 @@ test('session Speed survives native streamSimple conversion into the actual Code
     // name or a stale sidecar choice. This is not a model-switching mechanism.
     const kimiProvider = 'subscription-kimi-coding';
     const kimiModel = 'kimi-for-coding';
-    records.set(native.recordKeyFor('kimi-coding'), { kind: 'grant', payload: { type: 'oauth', access: 'SYNTHETIC-KIMI', expires: Date.now() + 3600000 } });
+    records.set(recordKeyOf('kimi-coding'), { kind: 'grant', payload: { type: 'oauth', access: 'SYNTHETIC-KIMI', expires: Date.now() + 3600000 } });
     mock.get('https://api.kimi.com').intercept({ method: 'GET', path: '/coding/v1/models' }).reply(200, { data: [{
       id: kimiModel, context_length: 1048576, supports_reasoning: true,
       reasoning: { type: 'only', effort: { valid: ['low', 'high', 'max'], default: 'max' } },

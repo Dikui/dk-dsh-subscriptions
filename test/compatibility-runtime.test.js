@@ -19,13 +19,13 @@ test('manifest enforces the declared DSH compatibility range', {
   const { evaluatePluginCompatibility } = await import(pathToFileURL(bootEntry).href);
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const peersOnly = { name: manifest.name, version: manifest.version, peerDependencies: manifest.peerDependencies };
-  for (const version of ['0.2.1-rc.5', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.5', '0.2.2', '0.2.9']) {
+  for (const version of ['0.2.1-rc.5', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.5', '0.2.2', '0.2.9', '0.3.0-rc.1', '0.3.0', '0.3.1']) {
     assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined,
       `engines.dsh must accept in-range DSH ${version} without an exemption`);
     assert.equal(evaluatePluginCompatibility(peersOnly, {}, version), undefined,
       `adapter peer must accept in-range DSH ${version}`);
   }
-  for (const version of ['0.2.1-rc.4', '0.2.1', '0.3.0']) {
+  for (const version of ['0.2.1-rc.4', '0.2.1', '0.4.0']) {
     for (const declaration of [manifest, peersOnly]) {
       const issue = evaluatePluginCompatibility(declaration, {}, version);
       assert.ok(issue, `out-of-range DSH ${version} must remain blocked`);
