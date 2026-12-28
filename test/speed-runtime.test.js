@@ -35,8 +35,8 @@ test('session Speed survives native streamSimple conversion into the actual Code
   const scope = {
     agents: { get: id => selected.has(id) ? { session: { id }, model: { current: () => selected.get(id) } } : undefined },
     storageDomain: { async open(spec) {
-      assert.equal(spec.name, spec.tables.enabled ? 'dk_subscription_persistent' : 'dk_subscription_speed');
-      assert.equal(spec.version, spec.tables.enabled ? 1 : 2);
+      assert.equal(spec.name, 'dk_subscription_speed');
+      assert.equal(spec.version, 2);
       return { table: name => ({ get: key => stored.get(`${name}:${key}`), async put(key, value) {
         assert.match(key, /^[a-f0-9]{64}$/); spec.tables[name].valueSchema.parse(value); stored.set(`${name}:${key}`, value);
       } }), close() {} };
@@ -75,7 +75,8 @@ test('session Speed survives native streamSimple conversion into the actual Code
     const hostRequire = module.createRequire(adapterEntry);
     const { credentialKey } = await import(pathToFileURL(credentialsEntry).href);
     const recordKeyOf = (providerId) => credentialKey('llm-pi-ai', providerId);
-    const { markAgentLoopRequest } = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href);
+    const { markAgentLoopRequest, LlmRuntime } = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href);
+    const { Context } = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/cordis')).href);
     const { apply } = await import('../index.js');
     records.set(recordKeyOf('openai-codex'), { kind: 'grant', payload: { type: 'oauth', access: token, refresh: 'SYNTHETIC-REFRESH', accountId, expires: Date.now() + 3600000 } });
     const catalogRoute = { method: 'GET', path: /^\/backend-api\/codex\/models\?/ };
@@ -98,9 +99,21 @@ test('session Speed survives native streamSimple conversion into the actual Code
     assert.equal(adapter.config.profiles().get(provider).transport, 'sse', 'without automatic proxying Codex must also use the guarded transport');
     let state = await request('speed-state', 'session-a'); assert.equal(state.status, 200);
     const codexState = await state.json();
-    assert.equal(codexState.persistent, false);
+    // medium/regression — Persistent belongs in the same DSH effort list as High.
+    const ctx = new Context();
+    t.after(() => ctx.fiber.dispose());
+    await ctx.plugin(LlmRuntime);
+    ctx.llm.registerAdapter([provider], adapter);
+    ctx.on('llm/stream', listeners.get('llm/stream'));
+    const info = await ctx.llm.resolveModelInfo(provider, model);
+    assert.deepEqual(info.reasoning.efforts.map(e => [e.id, e.name]), [['low', 'Low'], ['high', 'High'], ['persistent', 'Persistent']]);
+    assert.notEqual(info.reasoning.defaultEffort, 'persistent');
+    assert.ok(!JSON.stringify(info).includes('Synthetic long task'));
+    const nativeCall = await ctx.llm.prepareCall({ provider, model, reasoningEffort: 'persistent' });
+    assert.equal(nativeCall.config.reasoningEffort, 'persistent');
+    assert.equal(Object.hasOwn(codexState, 'persistent'), false);
     assert.ok(!JSON.stringify(codexState).includes('Synthetic long task'));
-    assert.equal((await request('persistent-select', 'session-a', 'true')).status, 400);
+    assert.equal((await (await request('persistent-select', 'session-a', true)).json()).error, 'INVALID_ACTION');
     assert.equal(codexState.source, 'model');
     assert.deepEqual(codexState.tiers.map(tier => tier.id), ['default', 'priority', 'ultrafast']);
     assert.equal((await request('speed-select', 'session-a', 'priority', false)).status, 400);
@@ -185,12 +198,17 @@ test('session Speed survives native streamSimple conversion into the actual Code
     assert.equal(captured[0].service_tier, 'priority');
     assert.equal(captured[0].reasoning.effort, 'high'); assert.equal(captured[0].model, model);
     assert.equal(Object.hasOwn(captured[1], 'service_tier'), false, 'explicit Normal does not send a nonstandard Codex field');
-    assert.equal((await (await request('persistent-select', 'session-a', true)).json()).persistent, true);
+    selected.set('session-a', { provider, model, reasoningEffort: 'persistent' });
     await request('speed-select', 'session-a', 'ultrafast', true);
     await stream('session-a'); // Same step/retry keeps priority.
     assert.equal(captured[2].service_tier, 'priority');
     assert.equal(captured[2].reasoning.effort, 'high');
-    await boundary('session-a'); const persistentReplay = await stream('session-a');
+    await boundary('session-a');
+    const nativeOptions = markAgentLoopRequest({ ...nativeCall.config, sessionId: 'session-a',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Synthetic' }] }] });
+    const nativeChunks = await Array.fromAsync(nativeCall.stream(nativeOptions));
+    assert.equal(nativeChunks.at(-1).reason.kind, 'stop', JSON.stringify(nativeChunks));
+    const persistentReplay = nativeChunks.at(-1).replayState;
     assert.equal(captured[3].service_tier, 'ultrafast');
     assert.equal(captured[3].reasoning.effort, 'disabled');
     // small/regression — Astra captures the effective native effort before onPayload runs.
@@ -199,8 +217,8 @@ test('session Speed survives native streamSimple conversion into the actual Code
     assert.equal(context.filter(item => item.content.includes('Synthetic long task')).length, 1);
     assert.match(context.at(-1).content, /Synthetic time budget[\s\S]*Deadline .* UTC\./);
     assert.equal(captured[3].input.at(-1).role, 'user');
-    assert.equal((await (await request('speed-state', 'session-b')).json()).persistent, false);
-    const review = Object.freeze({ provider, model, sessionId: 'session-a', purpose: 'auto-review', temperature: 0,
+    assert.equal((await (await request('speed-state', 'session-b')).json()).persistent, undefined);
+    const review = Object.freeze({ provider, model, sessionId: 'session-a', purpose: 'auto-review', reasoningEffort: 'persistent', temperature: 0,
       messages: [{ role: 'user', content: [{ type: 'text', text: 'Synthetic review' }] }] });
     await Array.fromAsync(listeners.get('llm/stream')(review, () => adapter.stream(review)));
     assert.equal(captured.length, 5);
@@ -217,8 +235,9 @@ test('session Speed survives native streamSimple conversion into the actual Code
       bodies.push(JSON.parse(decoded.toString('utf8')));
       return response('ok').replaceAll('msg_synthetic', `msg_synthetic_${bodies.length}`);
     }, { headers: { 'content-type': 'text/event-stream' } }).times(5);
-    async function replayStep(enabled, reasoningEffort) {
-      assert.equal((await request('persistent-select', 'session-a', enabled)).status, 200);
+    async function replayStep(reasoningEffort) {
+      const enabled = reasoningEffort === 'persistent';
+      selected.set('session-a', { provider, model, reasoningEffort });
       await boundary('session-a', 2);
       history.push({ role: 'user', content: [{ type: 'text', text: `step ${history.length}` }] });
       const options = markAgentLoopRequest({ provider, model, sessionId: 'session-a', reasoningEffort, messages: [...history] });
@@ -232,18 +251,18 @@ test('session Speed survives native streamSimple conversion into the actual Code
       assert.equal(body.input.filter(item => item.role === 'developer' && item.content.includes('Synthetic long task')).length, enabled ? 1 : 0);
       return [body.reasoning.effort, ...body.input.filter(item => item.type === 'configuration_update').map(item => item.reasoning.effort)];
     }
-    assert.deepEqual(await replayStep(false, 'low'), ['low']);
-    assert.deepEqual(await replayStep(false, 'high'), ['low', 'high']);
-    assert.deepEqual(await replayStep(true, 'high'), ['low', 'high', 'disabled']);
-    assert.deepEqual(await replayStep(true, 'high'), ['low', 'high', 'disabled']);
-    assert.deepEqual(await replayStep(false, 'high'), ['low', 'high', 'disabled', 'high']);
+    assert.deepEqual(await replayStep('low'), ['low']);
+    assert.deepEqual(await replayStep('high'), ['low', 'high']);
+    assert.deepEqual(await replayStep('persistent'), ['low', 'high', 'disabled']);
+    assert.deepEqual(await replayStep('persistent'), ['low', 'high', 'disabled']);
+    assert.deepEqual(await replayStep('high'), ['low', 'high', 'disabled', 'high']);
     // A prepared call keeps its reasoning/context, not authority for a removed tier.
     const beforeRemoval = await adapter.prepareCall(provider, model);
     t.mock.timers.tick(60001);
     const revalidating = Promise.withResolvers(), removed = Promise.withResolvers();
     mock.get('https://chatgpt.com').intercept(catalogRoute).reply(200, async () => {
       revalidating.resolve(); await removed.promise;
-      return { models: [{ ...catalog.models[0], service_tiers: [{ id: 'priority', name: 'Fast' }] }] };
+      return { models: [{ ...catalog.models[0], model_messages: {}, service_tiers: [{ id: 'priority', name: 'Fast' }] }] };
     });
     const obsolete = assert.rejects(stream('session-a', beforeRemoval), { code: 'UNSUPPORTED_SPEED' });
     try {
@@ -251,6 +270,11 @@ test('session Speed survives native streamSimple conversion into the actual Code
       assert.equal(captured.length, 5);
     } finally { removed.resolve(); }
     await obsolete;
+    const refreshed = await ctx.llm.resolveModelInfo(provider, model);
+    assert.deepEqual(refreshed.reasoning.efforts.map(e => e.id), ['low', 'high']);
+    await assert.rejects(ctx.llm.prepareCall({ provider, model, reasoningEffort: 'persistent' }),
+      error => error.failure?.code === 'UNSUPPORTED_REASONING_EFFORT');
+    assert.equal(captured.length, 5, 'revoked effort fails before any provider request');
     await assert.rejects(boundary('session-a'), { code: 'UNSUPPORTED_SPEED' });
     state = await request('speed-state', 'session-a'); assert.equal((await state.json()).stale, true);
     assert.equal((await request('speed-select', 'session-a', 'ultrafast', true)).status, 400);
@@ -285,9 +309,8 @@ test('session Speed survives native streamSimple conversion into the actual Code
     finally { switchDuringAuth.mock.restore(); }
     assert.equal(captured.length, 5);
     assert.equal((await request('speed-select', 'session-a', 'fast', true, accountAView)).status, 400);
-    assert.equal((await request('persistent-select', 'session-a', true, undefined, accountAView)).status, 400);
     const bView = await (await request('speed-state', 'session-a')).json();
-    assert.equal(bView.persistent, false);
+    assert.equal(bView.persistent, undefined);
     assert.equal(bView.selected, 'default');
     assert.notEqual(bView.viewScope, accountAView);
     assert.equal((await request('speed-select', 'session-a', 'fast', true, null)).status, 400);
@@ -323,7 +346,7 @@ test('session Speed survives native streamSimple conversion into the actual Code
     const grokState = await request('speed-state', 'session-b');
     const requestState = await grokState.json();
     assert.equal(requestState.persistent, undefined);
-    assert.equal((await (await request('persistent-select', 'session-b', true)).json()).error, 'UNSUPPORTED_PERSISTENT');
+    assert.ok(!(await adapter.resolveModel(grokProvider, grokModel)).reasoning?.efforts.some(e => e.id === 'persistent'));
     assert.equal(requestState.source, 'request');
     assert.deepEqual(requestState.tiers.map(tier => tier.id), ['default', 'priority']);
     const grokSelected = await request('speed-select', 'session-b', 'fast', true);

@@ -72,7 +72,13 @@ test('Speed preserves old sidecar choices and remembers each account/provider/mo
   // small/regression — on rollback the v2 reader must not replace explicit Normal with another session's Fast.
   await select('normal', 'default');
   await select('fast', 'priority');
-  await host.selectPersistent({ ...input('normal'), enabled: true, viewScope: (await state('normal')).viewScope });
+  await host.beginStep('normal', { ...selection, reasoningEffort: 'persistent' }, undefined, 1);
+  const active = await host.captureRequest({ ...input('normal'), reasoningEffort: 'persistent' }, {
+    provider: selection.provider, id: selection.model, speedAccount: account, persistent: { persistent_instructions: 'Synthetic' },
+    speed: { tiers: [{ id: 'priority' }] },
+  });
+  assert.equal(active.tier, 'default');
+  assert.ok(active.turnState);
   await facility.closeAll();
   const v2 = await backend.kv.open({ name: 'dk_subscription_speed', version: 2, compatibleVersions: [1],
     tables: ['sessions', 'recent'], layout: 'per-record', hasGlobal: false });
@@ -82,16 +88,15 @@ test('Speed preserves old sidecar choices and remembers each account/provider/mo
     assert.equal(tables.recent[key(JSON.stringify([selection.provider, selection.model, 'a']))]?.tier, 'priority');
   } finally { await v2.close(); }
   host = await mount();
-  assert.equal((await state('normal')).persistent, true);
+  assert.equal((await state('normal')).persistent, undefined);
   assert.equal((await state('normal')).selected, 'default');
-  await host.selectPersistent({ ...input('new-a2'), enabled: true, viewScope: (await state('new-a2')).viewScope });
   await select('new-a2', 'priority');
   await facility.closeAll(); host = await mount();
-  assert.equal((await state('new-a2')).persistent, true, 'an explicit choice survives a reload');
+  assert.equal((await state('new-a2')).selected, 'priority', 'an explicit choice survives a reload');
   assert.equal((await state('another')).selected, 'priority');
-  assert.equal((await state('another')).persistent, false, 'new sessions never inherit Persistent with Speed');
+  assert.equal((await state('another')).persistent, undefined, 'Speed never carries an effort');
   account = 'b';
-  assert.equal((await state('new-a2')).persistent, false);
+  assert.equal((await state('new-a2')).selected, 'default');
   selection = { provider, model: 'one' };
   assert.equal((await state('new-b')).selected, 'flex', 'account B retains its own choice');
 });

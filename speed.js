@@ -71,7 +71,6 @@ function canonicalTier(speed, value) {
 // The latest explicit choice is scoped to one account/provider/model. A session
 // copies it (or Normal) on first observation/use rather than following later clicks.
 export function createSpeedSelections({ read, write, readLast = () => undefined, writeLast = async () => {},
-  readPersistent = () => [], writePersistent,
   modelFor, displayModelFor = modelFor, viewScope, sessionExists, validateSelection = () => {} }) {
   const pending = new Map(), steps = new Map();
   const matchesChoice = (choice, input, account) => choice.provider === input.provider
@@ -134,7 +133,6 @@ export function createSpeedSelections({ read, write, readLast = () => undefined,
     const speed = modelSpeed(model), tier = selectedTier(choice, speed);
     return { sessionId: input.sessionId, provider: input.provider, model: input.model,
       source: speed.source, tiers: speed.tiers, selected: tier ?? 'default', stale: tier === undefined,
-      ...(supportsPersistent(input, model) ? { persistent: readPersistent(input.sessionId).some(row => matchesChoice(row, input, model.speedAccount)) } : {}),
       ...(viewScope ? { viewScope: viewScope(input, model.speedAccount) } : {}) };
   }
   async function state(input, signal) {
@@ -142,38 +140,24 @@ export function createSpeedSelections({ read, write, readLast = () => undefined,
     validateSelection(input);
     return stateOf(input, model, await bind(input, model, signal));
   }
-  async function select(input, signal, persistentChange = false) {
+  async function select(input, signal) {
     check(input);
-    if (persistentChange && typeof input.enabled !== 'boolean') fail('INVALID_REQUEST');
     // Reserve the click's queue position synchronously, even if its identity read
     // is slow or fails. Later saves cannot overtake a pending write.
     return queued(input.sessionId, display(input, signal), async (model, waited) => {
       signal?.throwIfAborted();
       const account = model.speedAccount;
       if (viewScope && input.viewScope !== viewScope(input, account)) fail('SPEED_MODEL_CHANGED');
-      const tier = persistentChange ? undefined : canonicalTier(modelSpeed(model), input.tier);
-      if (!persistentChange) {
-        if (tier === undefined) fail('UNSUPPORTED_SPEED');
-        if (tier !== 'default' && input.confirmed !== true) fail('SPEED_CONFIRMATION_REQUIRED');
-      }
+      const tier = canonicalTier(modelSpeed(model), input.tier);
+      if (tier === undefined) fail('UNSUPPORTED_SPEED');
+      if (tier !== 'default' && input.confirmed !== true) fail('SPEED_CONFIRMATION_REQUIRED');
       if (waited) {
         model = await display(input, signal);
         if (model.speedAccount !== account) fail('SPEED_MODEL_CHANGED');
-        if (!persistentChange && canonicalTier(modelSpeed(model), input.tier) !== tier) fail('UNSUPPORTED_SPEED');
+        if (canonicalTier(modelSpeed(model), input.tier) !== tier) fail('UNSUPPORTED_SPEED');
       }
       signal?.throwIfAborted();
       validateSelection(input);
-      const existing = choiceFor(input, account);
-      if (persistentChange) {
-        if (!supportsPersistent(input, model) || !writePersistent) fail('UNSUPPORTED_PERSISTENT');
-        // The view token comes from state(), which has already bound the speed.
-        if (!existing) fail('SPEED_MODEL_CHANGED');
-        const choices = readPersistent(input.sessionId).filter(row => !matchesChoice(row, input, account));
-        if (input.enabled) choices.push({ provider: input.provider, model: input.model, account });
-        if (choices.length > 1000) fail('SPEED_SELECTION_LIMIT');
-        await writePersistent(input.sessionId, choices);
-        return stateOf(input, model, existing);
-      }
       // An explicit Normal is stored too, so it overrides the remembered tier.
       const choice = { provider: input.provider, model: input.model, tier, ...(account ? { account } : {}) };
       await save(input, choice);
@@ -187,11 +171,8 @@ export function createSpeedSelections({ read, write, readLast = () => undefined,
   function snapshot(step, choice, model) {
     const tier = selectedTier(choice, modelSpeed(model));
     if (tier === undefined) fail('UNSUPPORTED_SPEED');
-    // A late bind can supply Speed, but cannot grant Persistent retroactively.
-    const persistent = supportsPersistent(step, model) && step.modesAtEntry.some(row => matchesChoice(row, step, model.speedAccount));
-    Object.assign(step, { account: choice.account, inherited: choice.inherited, tier, persistent });
+    Object.assign(step, { account: choice.account, inherited: choice.inherited, tier });
     delete step.atEntry;
-    delete step.modesAtEntry;
   }
   function forRequest(step, model, speed) {
     if (speed.tiers.length < 2) return undefined; // No capability: leave the wire request untouched.
@@ -201,7 +182,7 @@ export function createSpeedSelections({ read, write, readLast = () => undefined,
     fail('UNSUPPORTED_SPEED'); // Never reinterpret a step's canonical id as a new alias.
   }
   return {
-    state, select, selectPersistent: (input, signal) => select(input, signal, true),
+    state, select,
     // Called at the accepted step boundary; retries keep this value even if the
     // user changes Speed while the model is working. No selection leaks to tools.
     async beginStep(sessionId, selection, signal, turn) {
@@ -213,7 +194,7 @@ export function createSpeedSelections({ read, write, readLast = () => undefined,
       const previous = steps.get(sessionId);
       const continuing = Number.isSafeInteger(turn) && previous?.turn === turn
         && previous.provider === input.provider && previous.model === input.model;
-      const step = { ...input, atEntry: read(sessionId)?.choices, modesAtEntry: readPersistent(sessionId),
+      const step = { ...input, atEntry: read(sessionId)?.choices,
         turn, budget: continuing ? previous.budget : {} };
       steps.set(sessionId, step);
       let descriptor;
@@ -234,9 +215,11 @@ export function createSpeedSelections({ read, write, readLast = () => undefined,
     async captureRequest(options, model) {
       const step = steps.get(options.sessionId);
       const tier = await this.capture(options, model); // Includes recovery of a disconnected pre-step.
-      if (options.conversation !== true || !step?.persistent || step.provider !== options.provider
-        || step.model !== model.id || step.account !== model.speedAccount) return { tier };
-      if (!supportsPersistent(step, model)) fail('UNSUPPORTED_PERSISTENT');
+      // DSH freezes the selected effort in the call config, including retries.
+      if (options.conversation !== true || options.reasoningEffort !== 'persistent') return { tier };
+      if (!supportsPersistent(options, model)) fail('UNSUPPORTED_PERSISTENT');
+      if (!step || step.provider !== options.provider || step.model !== model.id
+        || step.account !== model.speedAccount) fail('MODEL_CATALOG_CHANGED');
       if (step.budget.account !== step.account) step.budget = { account: step.account, state: {} };
       return { tier, turnState: step.budget.state };
     },

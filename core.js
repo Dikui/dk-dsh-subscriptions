@@ -454,7 +454,6 @@ export function createHttpHandler(api) {
         case 'quota-state': return json(await api.quotaState(provider, request.signal));
         case 'speed-state': return json(await api.speedState(body, request.signal));
         case 'speed-select': return json(await api.speedSelect(body, request.signal));
-        case 'persistent-select': return json(await api.persistentSelect(body, request.signal));
         default: fail('INVALID_ACTION');
       }
     } catch (error) { return json(safeError(error), 400); }

@@ -90,11 +90,11 @@ OpenCode Go 的用量来自官方客户端使用的 `GET https://opencode.ai/zen
 
 ## Codex 持续模式（Persistent，实验性）
 
-在当前会话选择支持的 **OpenAI 订阅模型**，点击速度档位旁的「持续模式已关」即可开启，再点一次关闭。它与速度档位相互独立，从下一模型步骤起覆盖普通推理强度；关闭后恢复原来的推理选择。重试沿用该步骤的开关。此模式可能增加订阅额度消耗。偏好仅保存到当前会话、账号和模型，新会话及分叉默认关闭。自动审查、设置测试等辅助请求不使用该模式。
+在当前会话选择支持的 **OpenAI 订阅模型**，打开模型的推理强度菜单（例如当前显示 `High`），选择 `Persistent`。要退出，直接选回 `High` 或其他档位。速度档位（如 `Normal`）独立，不受影响。长任务可能消耗更多订阅额度。
 
-开关没出现时，先在订阅设置中刷新模型目录。只有账号目录明确提供 `persistent` 档位、`supported_in_api: true` 和有效的 `model_messages.persistent_instructions` 才显示。插件不读取本机 Codex 配置，不根据模型名称猜测支持情况。暂不支持成本预算 `persistent_cost_budget`，也不代填缺失指令；这两种情况下开关不显示。
+菜单里没有 `Persistent` 时，先在订阅设置中刷新模型目录。只有账号目录明确提供 `persistent` 档位、`supported_in_api: true` 和有效的 `model_messages.persistent_instructions` 才显示。插件不读取本机 Codex 配置，不根据模型名称猜测支持情况。暂不支持成本预算 `persistent_cost_budget`，也不代填缺失指令；这两种情况下不提供该档位。
 
-持续模式偏好单独存放在 `dk_subscription_persistent`，原有速度存储仍为 v2。步骤开始时确定开关；即使首次查询模型目录延迟或断网后恢复，后续点击也只影响下一步。
+档位由 DSH 原生模型选择管理，使用当前步骤固定的 `reasoningEffort`。重试沿用该步骤的选择；自动审查、设置测试等辅助请求不注入持续模式指令。旧版独立开关的偏好不再生效，请在推理强度菜单里重新选择 `Persistent`。若账号目录不再支持该档位，请切换到仍可用的推理强度后再发送。
 
 [协议转换](<persistent.js>) 参照 Codex 0.180.0，将当前步骤的有效推理档位设为 `disabled`，并使用目录下发的开发者指令。首次请求直接使用 `reasoning.effort`；有历史档位的 Astra 会话可通过 `configuration_update` 切换，保留先前的初始档位和历史更新。SDK 回放记录使用本步的有效档位。若目录包含 `persistent_turn_budget`，本轮首次发送时计算 UTC 截止时间，到刷新间隔后的下一次请求再更新。DSH 每次发送完整历史，插件只插入当前有效的一份指令和预算，不把它们写入聊天记录。截止时间保存在内存中，换轮、重新加载插件或会话重新挂载后重新计算。
 

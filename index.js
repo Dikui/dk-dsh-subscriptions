@@ -154,11 +154,17 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
   class SubscriptionAdapter extends PiAiAdapter {
     modelInfo(snapshot, provider, model) {
       const info = super.modelInfo(snapshot, provider, model);
-      const defaultEffort = this.modelOf(snapshot, provider, model).defaultReasoningEffort;
-      if (info.reasoning && !info.reasoning.defaultEffort && info.reasoning.efforts.some(effort => effort.id === defaultEffort)) {
-        return { ...info, reasoning: { ...info.reasoning, defaultEffort } };
+      const descriptor = this.modelOf(snapshot, provider, model);
+      const defaultEffort = descriptor.defaultReasoningEffort;
+      let reasoning = info.reasoning;
+      if (reasoning && !reasoning.defaultEffort && reasoning.efforts.some(effort => effort.id === defaultEffort)) {
+        reasoning = { ...reasoning, defaultEffort };
       }
-      return info;
+      if (provider === 'subscription-openai-codex' && descriptor.persistent) {
+        const effort = { id: 'persistent', name: 'Persistent', description: 'For long tasks. May use more subscription quota.' };
+        reasoning = { ...reasoning, efforts: [...(reasoning?.efforts ?? []), effort] };
+      }
+      return reasoning ? { ...info, reasoning } : info;
     }
     async *streamWithSnapshot(options, snapshot) {
       if (!canGuardTransport) fail('MODEL_TRANSPORT_UNAVAILABLE');
@@ -178,6 +184,8 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
       const descriptor = this.modelOf(snapshot, provider, id);
       if (!live.speedAccount || descriptor.speedAccount !== live.speedAccount) fail('MODEL_CATALOG_CHANGED');
       const { tier, turnState } = await speedSelections?.captureRequest(options, { ...live, provider }) ?? {};
+      const persistent = provider === 'subscription-openai-codex' && options.reasoningEffort === 'persistent';
+      if (persistent && (!descriptor.persistent || !live.persistent || !speedSelections)) fail('UNSUPPORTED_PERSISTENT');
       const changed = tier === undefined ? 'MODEL_CATALOG_CHANGED' : 'SPEED_MODEL_CHANGED';
       let guardFailure;
       const profile = this.profileOf(snapshot, provider).piProvider;
@@ -234,8 +242,13 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
           return profile.streamSimple(model, context, guarded);
         },
       });
-      const reasoningEffort = options.reasoningEffort ?? descriptor.defaultReasoningEffort;
-      const requestOptions = { ...options, ...(reasoningEffort ? { reasoningEffort } : {}), signal };
+      // Keep the DSH selection intact. pi-ai only accepts its own levels; the
+      // conversation override above maps to disabled, auxiliary calls use normal defaults.
+      const requestOptions = { ...options, signal };
+      if (persistent) delete requestOptions.reasoningEffort;
+      if (requestOptions.reasoningEffort == null && descriptor.defaultReasoningEffort) {
+        requestOptions.reasoningEffort = descriptor.defaultReasoningEffort;
+      }
       // Codex Responses rejects temperature, including the zero sent by DSH Auto review.
       if (provider === 'subscription-openai-codex') delete requestOptions.temperature;
       const stream = super.streamWithSnapshot(requestOptions, { ...snapshot, models: requestModels });
