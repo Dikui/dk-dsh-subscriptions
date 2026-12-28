@@ -13,7 +13,7 @@ let adapterUrl;
 try { adapterUrl = pathToFileURL(createRequire(require.resolve(process.env.DSH_TEST_UNDICI ?? 'undici')).resolve('@deepseek-ai/dsh-llm-pi-ai')); }
 catch (error) { if (process.env.DSH_TEST_UNDICI) throw error; }
 
-// Real JSON medium + domain: open a persisted v1 sidecar as v2, write, then reopen.
+// Real JSON medium + domain: open a persisted v1 sidecar, write, then reopen.
 // Uses only synthetic scopes and an empty temp directory, no transport or credentials.
 test('Speed preserves old sidecar choices and remembers each account/provider/model independently', {
   skip: !adapterUrl ? 'Set DSH_TEST_UNDICI to the desktop runtime.' : false,
@@ -41,7 +41,7 @@ test('Speed preserves old sidecar choices and remembers each account/provider/mo
   const ctx = { storageDomain: facility, agents: { get: () => ({ model: { current: () => selection } }) },
     effect() {}, on() {}, connection: { fetch: { register() {} } } };
   const mount = () => createSpeedHost(ctx, { adapterUrl, isConversation: () => true,
-    modelFor: async (provider, id) => ({ provider, id, speedAccount: account, speed: { tiers: [
+    modelFor: async (provider, id) => ({ provider, id, speedAccount: account, persistent: { persistent_instructions: 'Synthetic' }, speed: { tiers: [
       { id: 'priority', aliases: ['fast'] }, { id: 'flex' },
     ] } }) });
   let host = await mount();
@@ -69,6 +69,29 @@ test('Speed preserves old sidecar choices and remembers each account/provider/mo
   assert.equal((await state('new-a2')).selected, 'flex', 'same account / different model has its own last');
   selection = { provider: 'subscription-openai-codex', model: 'two' };
   assert.equal((await state('new-a2')).selected, 'default', 'same model ID on another provider is separate');
-  account = 'b'; selection = { provider, model: 'one' };
+  // small/regression — on rollback the v2 reader must not replace explicit Normal with another session's Fast.
+  await select('normal', 'default');
+  await select('fast', 'priority');
+  await host.selectPersistent({ ...input('normal'), enabled: true, viewScope: (await state('normal')).viewScope });
+  await facility.closeAll();
+  const v2 = await backend.kv.open({ name: 'dk_subscription_speed', version: 2, compatibleVersions: [1],
+    tables: ['sessions', 'recent'], layout: 'per-record', hasGlobal: false });
+  try {
+    const { tables } = await v2.loadAll();
+    assert.deepEqual(tables.sessions[key('normal')]?.choices, [{ ...selection, account: 'a', tier: 'default' }]);
+    assert.equal(tables.recent[key(JSON.stringify([selection.provider, selection.model, 'a']))]?.tier, 'priority');
+  } finally { await v2.close(); }
+  host = await mount();
+  assert.equal((await state('normal')).persistent, true);
+  assert.equal((await state('normal')).selected, 'default');
+  await host.selectPersistent({ ...input('new-a2'), enabled: true, viewScope: (await state('new-a2')).viewScope });
+  await select('new-a2', 'priority');
+  await facility.closeAll(); host = await mount();
+  assert.equal((await state('new-a2')).persistent, true, 'an explicit choice survives a reload');
+  assert.equal((await state('another')).selected, 'priority');
+  assert.equal((await state('another')).persistent, false, 'new sessions never inherit Persistent with Speed');
+  account = 'b';
+  assert.equal((await state('new-a2')).persistent, false);
+  selection = { provider, model: 'one' };
   assert.equal((await state('new-b')).selected, 'flex', 'account B retains its own choice');
 });

@@ -49,6 +49,7 @@ test('Speed releases its storage domain so a reloaded host can serve the toolbar
       if (round === 0) assert.equal((await request({ action: 'speed-select', tier: 'priority', confirmed: true, viewScope: state.viewScope })).status, 200);
       await fiber.dispose();
       assert.equal(facility.get('dk_subscription_speed'), undefined, 'unload closes and releases the domain before reload');
+      assert.equal(facility.get('dk_subscription_persistent'), undefined, 'unload releases Persistent independently');
     }
   } finally {
     await ctx.fiber.dispose();

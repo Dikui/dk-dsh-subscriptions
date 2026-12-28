@@ -736,14 +736,19 @@ test('registered subscription routes use the same remote catalogs and native OAu
       assert.equal(failure.code, 'TRANSPORT');
       assert.match(failure.message, /MODEL_CATALOG_NETWORK/);
       // Feed that finish into the shipped executor at its final remaining attempt. No replay by the plugin.
+      // DSH 0.4 changed both the event and its envelope. Pin the expected
+      // contract to the selected runtime rather than accepting either event.
+      const retryVersion = hostRequire(module.findPackageJSON('@deepseek-ai/dsh-llm-retry', pathToFileURL(adapterEntry))).version;
+      const finishEvent = retryVersion.startsWith('0.4.');
       let recover, projection, state = {}, disposeRetry;
       await retry.apply({ fiber: ctx.fiber, effect(cb) { disposeRetry = cb(); },
-        on(name, listener) { assert.equal(name, 'agent/request-error'); recover = listener; return () => {}; },
+        on(name, listener) { assert.equal(name, finishEvent ? 'agent/request-finish' : 'agent/request-error'); recover = listener; return () => {}; },
         sessionProjections: { register(spec) { projection = spec; return { stateOf: () => state }; } },
       });
       t.after(() => disposeRetry());
       const session = { append(type, data) { state = projection.apply(state, { type, data }); } };
-      const payload = { agent: { session }, provider: route, turn: 1, step: 1, failure, signal: exec.signal,
+      const payload = { agent: { session }, turn: 1, step: 1, signal: exec.signal,
+        ...(finishEvent ? { config: prepared.config, reason: chunks[0].reason } : { provider: route, failure }),
         retryPolicy: { ...prepared.retryPolicy, maxRetries: 1, initialDelayMs: 1, maxDelayMs: 1 } };
       assert.deepEqual(await recover(payload, () => assert.fail('one retry remains')), { kind: 'retry' });
       assert.equal(await recover(payload, () => 'exhausted'), 'exhausted');

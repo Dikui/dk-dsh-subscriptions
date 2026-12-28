@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fail } from './core.js';
 import { codexSpeed } from './speed.js';
+import { codexPersistent } from './persistent.js';
 
 const levels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -34,7 +35,7 @@ function codexModels(value, baseline) {
     selected.set(id, { priority: Number.isFinite(row.priority) ? row.priority : 0, model: {
       ...base, id, name: typeof row.display_name === 'string' && row.display_name.trim() ? row.display_name.slice(0, 200) : id,
       input: input.length ? [...new Set(input)] : ['text'], reasoning, thinkingLevelMap,
-      speed: codexSpeed(row),
+      speed: codexSpeed(row), persistent: codexPersistent(row),
       supportsReasoningEffortUpdates: row.supports_reasoning_effort_updates === true,
       ...(reasoning && thinkingLevelMap[defaultEffort] != null ? { defaultReasoningEffort: defaultEffort } : {}),
       contextWindow: positive(row.context_window) ? row.context_window : positive(row.max_context_window) ? row.max_context_window : base.contextWindow,

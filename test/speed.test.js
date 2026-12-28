@@ -43,6 +43,70 @@ test('all 32 advertised non-default Speed tiers remain selectable after capabili
   assert.equal((await speeds.select({ ...input, tier: 'tier-31', confirmed: true })).selected, 'tier-31');
 });
 
+function memoryModes() {
+  const enabled = new Map();
+  return { readPersistent: id => enabled.get(id) ?? [], writePersistent: async (id, choices) => enabled.set(id, choices) };
+}
+
+test('Persistent budgets follow accepted turns, not retries, auxiliary calls or other sessions', async () => {
+  const input = { sessionId: 'session-a', provider: 'subscription-openai-codex', model: 'account-model' };
+  const model = await discover({ supported_reasoning_levels: [{ effort: 'high' }, { effort: 'persistent' }],
+    model_messages: { persistent_instructions: 'Synthetic instruction' } });
+  const records = new Map();
+  const host = createSpeedSelections({ ...memoryModes(), read: id => records.get(id), write: async (id, value) => records.set(id, value),
+    modelFor: async () => model, sessionExists: () => true });
+  const capture = async (descriptor = model, conversation = true) => (await host.captureRequest({ ...input, conversation }, descriptor)).turnState;
+  const step = turn => host.beginStep(input.sessionId, input, undefined, turn);
+  assert.equal((await host.state(input)).persistent, false);
+  await host.selectPersistent({ ...input, enabled: true });
+  assert.equal(await capture(), undefined, 'no accepted step');
+  await step(1);
+  const initial = await capture();
+  assert.ok(initial, 'no speed tiers are required');
+  assert.equal(await capture(model, false), undefined);
+  assert.equal(await capture({ ...model, speedAccount: 'other' }), undefined);
+  await assert.rejects(capture({ ...model, persistent: undefined }), { code: 'UNSUPPORTED_PERSISTENT' });
+  await step(1);
+  assert.equal(await capture(), initial);
+  await step(2);
+  const next = await capture();
+  assert.ok(next); assert.notEqual(next, initial);
+  await host.selectPersistent({ ...input, enabled: false });
+  assert.equal(await capture(), next, 'in-flight retries retain their selection');
+  await step(2);
+  assert.equal(await capture(), undefined);
+  await host.selectPersistent({ ...input, enabled: true });
+  await step(3);
+  assert.ok(await capture());
+  host.endSession(input.sessionId);
+  assert.equal(await capture(), undefined);
+});
+
+// small/regression — a cold session can open the toolbar while strict catalog lookup is pending.
+test('first Persistent click after step entry only applies to the next step, even after a disconnect', async () => {
+  const input = { sessionId: 'cold', provider: 'subscription-openai-codex', model: 'account-model' };
+  const model = await discover({ supported_reasoning_levels: [{ effort: 'high' }, { effort: 'persistent' }],
+    model_messages: { persistent_instructions: 'Synthetic instruction' } });
+  for (const disconnected of [false, true]) {
+    const lookup = Promise.withResolvers();
+    let saved, cold = true;
+    const host = createSpeedSelections({ ...memoryModes(), read: () => saved, write: async (_, value) => { saved = value; },
+      modelFor: () => cold ? lookup.promise : model, displayModelFor: async () => model, sessionExists: () => true });
+    const step = () => host.beginStep(input.sessionId, input, undefined, 1);
+    const capture = async () => (await host.captureRequest({ ...input, conversation: true }, model)).turnState;
+    const entering = step();
+    if (disconnected) { lookup.reject(new SubscriptionError('MODEL_CATALOG_NETWORK')); await entering; }
+    assert.equal((await host.state(input)).persistent, false);
+    await host.selectPersistent({ ...input, enabled: true });
+    if (!disconnected) { lookup.resolve(model); await entering; }
+    assert.equal(await capture(), undefined, 'first request keeps the off state at entry');
+    assert.equal(await capture(), undefined, 'retry keeps the same mode');
+    cold = false;
+    await step();
+    assert.ok(await capture(), 'next step sees the saved choice');
+  }
+});
+
 test('legacy Fast capability remains available alongside an empty newer tier list', async () => {
   const model = await discover({ service_tiers: [], additional_speed_tiers: ['fast'] });
   assert.deepEqual(model.speed.tiers.map(tier => tier.id), ['default', 'priority']);

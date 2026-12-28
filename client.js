@@ -11,6 +11,11 @@ window.__ModuleLoader__.load({
         speedLoading: 'Loading speed…', speedError: 'Speed unavailable · retry', speedSaving: 'Saving speed…',
         speedStale: 'The saved speed is no longer supported. Select Normal before continuing.',
         speedChanged: 'The selected model changed. Reload Speed and try again.',
+        speedPersistent: 'Persistent', speedPersistentOn: 'Persistent on', speedPersistentOff: 'Persistent off',
+        speedPersistentHelp: 'Codex Persistent overrides the normal reasoning effort from the next model step. It may use more subscription quota.',
+        persistentLocation: 'Supported models show a Persistent switch next to the speed selector.',
+        persistentSaveError: 'Persistent not confirmed · reload',
+        persistentError: 'Persistent unavailable · retry',
         close: 'Close', loading: 'Loading subscriptions…', retry: 'Retry', connect: 'Connect', reconnect: 'Reconnect', cancel: 'Cancel authorization', logout: 'Remove credential',
         saved: 'Credential saved · entitlement not verified', missing: 'No subscription credential saved', apiKey: 'An API key exists; it is not a subscription credential.', unavailable: 'Unavailable',
         running: 'Waiting for authorization', authorized: 'Authorization finished', cancelled: 'Stopped waiting. A pending credential save may still finish; remove it if it appears.', failed: 'Authorization failed',
@@ -75,6 +80,11 @@ window.__ModuleLoader__.load({
         speedLoading: '正在加载速度…', speedError: '速度不可用 · 重试', speedSaving: '正在保存速度…',
         speedStale: '已保存的速度不再受支持，请先选择正常档位再继续。',
         speedChanged: '所选模型已变化，请重新加载速度后重试。',
+        speedPersistent: '持续模式', speedPersistentOn: '持续模式已开', speedPersistentOff: '持续模式已关',
+        speedPersistentHelp: 'Codex 持续模式（Persistent）从下一个模型步骤起覆盖常规推理强度，可能消耗更多订阅额度。',
+        persistentLocation: '支持的模型会在会话速度档位旁显示持续模式开关。',
+        persistentSaveError: '持续模式未确认 · 重新加载',
+        persistentError: '持续模式不可用 · 重试',
         close: '关闭', loading: '正在加载订阅…', retry: '重试', connect: '连接', reconnect: '重新连接', cancel: '取消授权', logout: '移除凭证',
         saved: '凭证已保存 · 订阅权益未验证', missing: '尚未保存订阅凭证', apiKey: '存在 API 密钥，但它不是订阅凭证。', unavailable: '暂不可用',
         running: '等待授权', authorized: '授权已完成', cancelled: '已停止等待。进行中的凭证保存可能仍会完成；如出现凭证，请移除。', failed: '授权失败',
@@ -516,7 +526,8 @@ window.__ModuleLoader__.load({
               || typeof data.viewScope !== 'string' || !data.viewScope || data.viewScope.length > 128
               || !Array.isArray(data.tiers) || !data.tiers.length || data.tiers.length > 33
               || !data.tiers.every(tier => typeof tier?.id === 'string' && typeof tier.name === 'string')
-              || !data.tiers.some(tier => tier.id === data.selected)) throw new Error('BAD_RESPONSE');
+              || !data.tiers.some(tier => tier.id === data.selected)
+              || (data.persistent !== undefined && typeof data.persistent !== 'boolean')) throw new Error('BAD_RESPONSE');
             return data;
           }
           async function refresh() {
@@ -541,21 +552,36 @@ window.__ModuleLoader__.load({
           const currentSpeed = speed && speed.sessionId === sessionId && speed.provider === provider && speed.model === model ? speed : null;
           if (!supported) return null;
           const label = tier => tier.id === 'default' && tier.name === 'Normal' ? t('speedNormal') : tier.name;
-          async function choose(tier) {
-            if (busy || saving.current || (tier === currentSpeed.selected && !currentSpeed.stale)) return;
+          function choose(tier) {
+            if (tier === currentSpeed.selected && !currentSpeed.stale) return;
+            return saveChoice('speed-select', { tier, confirmed: tier !== 'default' }, { selected: tier });
+          }
+          const showPersistent = typeof currentSpeed?.persistent === 'boolean';
+          function togglePersistent(enabled) {
+            if (!showPersistent || state.pending !== null || enabled === currentSpeed.persistent) return;
+            return saveChoice('persistent-select', { enabled }, { persistent: enabled });
+          }
+          async function saveChoice(action, fields, optimistic) {
+            if (busy || saving.current) return;
             saving.current = true;
             const version = ++generation.current;
             active.current?.abort(); const controller = new AbortController(); active.current = controller;
             setBusy(true); setError(null);
-            setSpeed({ ...currentSpeed, selected: tier });
-            try { const data = await send('speed-select', { tier, confirmed: tier !== 'default', viewScope: currentSpeed.viewScope }, controller.signal);
+            setSpeed({ ...currentSpeed, ...optimistic });
+            try { const data = await send(action, { ...fields, viewScope: currentSpeed.viewScope }, controller.signal);
+              if (action === 'persistent-select' && data.persistent !== fields.enabled) throw new Error('BAD_RESPONSE');
               if (generation.current === version) {
                 if (directory.getSnapshot().groups !== state.groups) { saving.current = false; await refresh(); }
                 else setSpeed(data);
               }
-            } catch (error) { if (!controller.signal.aborted && generation.current === version) setError(error.message); }
+            } catch (error) {
+              if (!controller.signal.aborted && generation.current === version) {
+                setError(action === 'persistent-select' && error.message !== 'UNSUPPORTED_PERSISTENT' ? 'PERSISTENT_SAVE' : error.message);
+              }
+            }
             finally { if (generation.current === version) { saving.current = false; setBusy(false); } }
           }
+          const retryText = t(error === 'UNSUPPORTED_PERSISTENT' ? 'persistentError' : error === 'PERSISTENT_SAVE' ? 'persistentSaveError' : 'speedError');
           return h('div', { className: 'sl-speed' },
             h('style', null, `
               .sl-speed{display:inline-flex;align-items:center;gap:4px;min-width:0;color:var(--dsw-alias-label-caption);font-size:13px;font-weight:400;line-height:20px}
@@ -567,9 +593,14 @@ window.__ModuleLoader__.load({
               .sl-speed-control:has(select:focus-visible){box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary))}
               .sl-speed button{font:inherit;color:inherit;background:transparent;border:0;border-radius:var(--dsw-radius-sm,4px);height:28px;padding:0 8px;cursor:pointer}
               .sl-speed button:focus-visible{outline:2px solid var(--dsw-focus-ring-color);outline-offset:2px}
+              .sl-speed .sl-speed-persistent{display:inline-flex;align-items:center;gap:4px;min-width:0;padding:0 6px;white-space:nowrap;border:1px solid transparent}
+              .sl-speed-persistent[aria-pressed=true]{color:var(--dsw-alias-state-business-primary);border-color:var(--dsw-alias-state-business-primary)}
+              .sl-speed-persistent:disabled{color:var(--dsw-alias-label-caption);cursor:default}
+              .sl-speed-persistent-dot{flex:none;width:6px;height:6px;border-radius:50%;background:currentColor;opacity:.35}
+              .sl-speed-persistent[aria-pressed=true] .sl-speed-persistent-dot{opacity:1}
               @media(hover:hover){.sl-speed-control:has(select:not(:disabled)):hover,.sl-speed button:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover)}}
             `),
-            error ? h('button', { type: 'button', onClick: refresh, title: error === 'SPEED_MODEL_CHANGED' ? t('speedChanged') : t('speedError') }, t('speedError'))
+            error ? h('button', { type: 'button', onClick: refresh, title: error === 'SPEED_MODEL_CHANGED' ? t('speedChanged') : retryText }, retryText)
               : !currentSpeed ? h('span', { role: 'status' }, t('speedLoading'))
               : h(React.Fragment, null,
                 h('span', { className: 'sl-speed-control', 'aria-busy': busy },
@@ -581,7 +612,13 @@ window.__ModuleLoader__.load({
                     title: currentSpeed.stale ? t('speedStale') : undefined,
                     onChange: event => choose(event.target.value),
                   }, currentSpeed.tiers.map(tier => h('option', { key: tier.id, value: tier.id }, label(tier))))),
-                currentSpeed.stale && h('button', { type: 'button', disabled: busy, title: t('speedStale'), onClick: () => choose('default') }, t('speedNormal'))));
+                currentSpeed.stale && h('button', { type: 'button', disabled: busy, title: t('speedStale'), onClick: () => choose('default') }, t('speedNormal')),
+                showPersistent && h('button', { type: 'button', className: 'sl-speed-persistent', 'aria-pressed': currentSpeed.persistent,
+                  'aria-label': t('speedPersistent'), 'aria-description': t('speedPersistentHelp'), 'aria-busy': busy,
+                  disabled: busy || state.pending !== null, title: t('speedPersistentHelp'), 'data-state': currentSpeed.persistent ? 'on' : 'off',
+                  onClick: () => togglePersistent(!currentSpeed.persistent),
+                }, h('span', { className: 'sl-speed-persistent-dot', 'aria-hidden': true }),
+                h('span', { className: 'sl-speed-value' }, t(currentSpeed.persistent ? 'speedPersistentOn' : 'speedPersistentOff')))));
         }
         function Panel({ close, embedded = close === undefined }) {
           React.useSyncExternalStore(subscribe, snapshot, snapshot);
@@ -813,6 +850,7 @@ window.__ModuleLoader__.load({
                 h('header', null, h('h3', null, provider.name), h('span', { className: `sl-status${provider.configured ? ' sl-saved' : ''}`, role: 'status' },
                   t(!provider.available ? 'unavailable' : provider.configured ? 'saved' : 'missing'))),
                 provider.credentialKind === 'api-key' && h('p', { className: 'sl-muted' }, t('apiKey')),
+                provider.id === 'openai-codex' && provider.configured && h('p', { className: 'sl-muted' }, t('persistentLocation'), ' ', t('speedPersistentHelp')),
                 h('div', { className: 'sl-actions' },
                   h('button', { type: 'button', disabled: disabled || isRunning || !provider.available, onClick: () => startLogin(provider.id) }, t(provider.configured ? 'reconnect' : 'connect')),
                   isRunning && h('button', { type: 'button', disabled, onClick: () => run(provider.id, 'cancel', { attemptId: attempt.id }) }, t('cancel')),

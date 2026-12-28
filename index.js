@@ -1,5 +1,6 @@
 import { createRequire, findPackageJSON } from 'node:module';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { credentialKey } from '@deepseek-ai/dsh-credentials';
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai';
@@ -11,6 +12,7 @@ import { accountModelSources, speedAccountOf } from './model-sources.js';
 import { registerVendorSkills } from './vendor-skills.js';
 import { createSpeedHost } from './speed-host.js';
 import { modelSpeed, withSpeedPayload } from './speed.js';
+import { persistentPayload } from './persistent.js';
 import packageInfo from './package.json' with { type: 'json' };
 
 export const name = 'dk-dsh-subscriptions';
@@ -175,7 +177,7 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
       if (!live) fail('UNKNOWN_MODEL');
       const descriptor = this.modelOf(snapshot, provider, id);
       if (!live.speedAccount || descriptor.speedAccount !== live.speedAccount) fail('MODEL_CATALOG_CHANGED');
-      const tier = await speedSelections?.capture(options, { ...live, provider });
+      const { tier, turnState } = await speedSelections?.captureRequest(options, { ...live, provider }) ?? {};
       const changed = tier === undefined ? 'MODEL_CATALOG_CHANGED' : 'SPEED_MODEL_CHANGED';
       let guardFailure;
       const profile = this.profileOf(snapshot, provider).piProvider;
@@ -202,6 +204,7 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
               const current = activeModel();
               if (!models.isAuthorizedFor(grant) || current?.speedAccount !== live.speedAccount) fail(changed);
               if (tier !== undefined && !modelSpeed({ ...current, provider }).tiers.some(item => item.id === tier)) fail('UNSUPPORTED_SPEED');
+              if (turnState && !isDeepStrictEqual(current.persistent, live.persistent)) fail('UNSUPPORTED_PERSISTENT');
             } catch (error) {
               // OpenAI clients replace local fetch failures with generic connection errors.
               // Keep our classifications; never expose a storage exception or SDK secret.
@@ -214,6 +217,14 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
           }
           const downstream = nativeOptions.fetch ?? globalThis.fetch;
           const guarded = withSpeedPayload(nativeOptions, tier, () => authorize(sdkBearer));
+          if (turnState) {
+            // pi-ai captures providerThinkingLevel before onPayload. Map a request-local
+            // level through its native resolver without changing the user's model or effort.
+            model = { ...model, reasoning: true, thinkingLevelMap: { ...model.thinkingLevelMap, off: 'disabled' } };
+            guarded.reasoning = 'off';
+            const prepare = guarded.onPayload;
+            guarded.onPayload = async (...args) => persistentPayload(await prepare(...args), live.persistent, turnState);
+          }
           guarded.fetch = (input, init) => {
             // Snapshot the SDK's fully merged wire headers; do not substitute a good
             // key for a bad Authorization header, nor re-read mutable caller headers.
@@ -231,6 +242,12 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
       for await (const chunk of network.wrap(stream)) {
         if (chunk.type === 'finish' && chunk.reason.kind === 'error' && guardFailure) {
           yield { ...chunk, reason: { ...chunk.reason, failure: guardFailure } };
+        } else if (provider === 'subscription-openai-codex' && chunk.type === 'finish'
+          && chunk.replayState?.response?.kind === 'pi-ai' && chunk.replayState.response.provider === 'openai-codex') {
+          // DSH validates the saved provider against the session route. subscriptionBindings
+          // restores the native identity only at the SDK boundary on the next request.
+          const { replayState } = chunk;
+          yield { ...chunk, replayState: { ...replayState, response: { ...replayState.response, provider } } };
         } else yield chunk;
       }
     }
