@@ -346,7 +346,7 @@ export async function apply(ctx, { kimiDatasource = false, grokXSearch = false, 
   });
   const routes = [...bindings.profiles().keys()];
   if (routes.length) ctx.llm.registerAdapter(routes, adapter);
-  const vendorTools = await registerVendorSkills(ctx, { kimiDatasource, grokXSearch, adapterUrl,
+  const vendorTools = await registerVendorSkills(ctx, { kimiDatasource, grokXSearch,
     version: packageInfo.version, signal: lifetime.signal,
     getAuth: (route, signal) => network.run(() => authModels.getAuth(route, { signal })),
     fetchTool: (url, options) => network.run(() => fetch(url, options)),

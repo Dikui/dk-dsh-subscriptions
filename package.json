@@ -1,6 +1,6 @@
 {
   "name": "dk-dsh-subscriptions",
-  "version": "0.0.22",
+  "version": "0.0.23",
   "private": true,
   "type": "module",
   "description": "Minimal isolated OAuth connections for coding subscriptions in DeepSeek Harness",
@@ -27,6 +27,7 @@
     "speed-host.js",
     "persistent.js",
     "vendor-skills.js",
+    "on-demand.js",
     "kimi-tools.js",
     "grok-tools.js",
     "client.js",

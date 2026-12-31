@@ -90,6 +90,12 @@ test('registered subscription routes use the same remote catalogs and native OAu
   const exec = { signal: new AbortController().signal };
   const calls = () => agent.getCallHistory().calls().map(call => [call.method, call.origin, call.path]);
   const inferenceCalls = () => calls().filter(([method, , path]) => method === 'POST' && /responses|completions|\/tools$/.test(path));
+  const callerText = async (host, agent, name) => {
+    const entry = (await host.nextTools(agent)).get(name);
+    assert.ok(entry, name);
+    const value = await entry.execute({}, { agent, signal: new AbortController().signal });
+    return typeof value === 'string' ? value : JSON.stringify(value);
+  };
   const disconnectKimi = count => agent.get('https://api.kimi.com').intercept({ method: 'GET', path: '/coding/v1/models' })
     .replyWithError(Object.assign(new Error('Synthetic TLS timeout'), { code: 'ETIMEDOUT' })).times(count);
   const accessFor = (id, suffix = '') => id === 'openai-codex'
@@ -238,16 +244,22 @@ test('registered subscription routes use the same remote catalogs and native OAu
     native = await import(pathToFileURL(adapterEntry).href);
     const { credentialKey } = await import(pathToFileURL(credentialsEntry).href);
     recordKeyOf = (providerId) => credentialKey('llm-pi-ai', providerId);
-    // small/spec — vendor skill opt-in matrix, observed at the actual catalog and step boundary.
-    for (const [kimiDatasource, grokXSearch, names] of [
-      [false, false, []], [true, false, ['kimi-datasource']], [false, true, ['grok-x-search']],
-      [true, true, ['grok-x-search', 'kimi-datasource']],
-    ]) await t.test(`skill catalog reflects Kimi=${kimiDatasource}, Grok=${grokXSearch} without admitting tools`, async t => {
+    // small/spec — vendor entry opt-in matrix, observed at the actual tool registry and skill catalog.
+    for (const [kimiDatasource, grokXSearch, entries, skills] of [
+      [false, false, [], []],
+      [true, false, ['open_kimi_datasource'], ['kimi-datasource']],
+      [false, true, ['open_grok_search'], ['grok-x-search']],
+      [true, true, ['open_grok_search', 'open_kimi_datasource'], ['grok-x-search', 'kimi-datasource']],
+    ]) await t.test(`tool entries reflect Kimi=${kimiDatasource}, Grok=${grokXSearch} without exposing business tools`, async t => {
       const host = await chatHost();
-      if (!host.supportsConditions) return t.skip('host has no step-time conditional admission; vendor skills stay disabled');
+      if (!host.supportsOnDemand) return t.skip('host has no Agent-scoped tool inclusion; vendor entries stay disabled');
       const { settings } = await mount({ host, config: { kimiDatasource, grokXSearch } });
-      assert.deepEqual((await host.ctx.skills.list()).map(skill => skill.name), names);
-      assert.deepEqual([...(await host.nextTools(host.sessionAgent('new'))).keys()], []);
+      assert.deepEqual((await host.ctx.skills.list()).map(skill => skill.name).sort(), skills);
+      assert.deepEqual(host.ctx.tools.getAll().map(tool => tool.name).sort(), [...entries,
+        ...(kimiDatasource ? ['kimi_get_data_source_desc', 'kimi_call_data_source_tool'] : []),
+        ...(grokXSearch ? ['grok_x_search'] : [])].sort());
+      assert.deepEqual([...host.ctx.tools.getAll(host.sessionAgent('new'))].map(tool => tool.name).sort(), entries);
+      assert.deepEqual([...(await host.nextTools(host.sessionAgent('new'))).keys()].sort(), entries, 'business tools stay out of the model step');
       const state = await settings();
       assert.equal(state.vendorTools.kimiDatasource.enabled, kimiDatasource);
       assert.equal(state.vendorTools.grokXSearch.enabled, grokXSearch);
@@ -902,7 +914,7 @@ test('registered subscription routes use the same remote catalogs and native OAu
       assert.equal(calls().filter(([method, origin]) => method === 'POST' && origin.startsWith('https://auth.')).length, 3);
       agent.assertNoPendingInterceptors();
     });
-    await t.test('hosts without conditional dispatch keep settings and all model routes, not vendor skills', async () => {
+    await t.test('hosts without Agent-scoped tool inclusion keep settings and all model routes, not vendor entries', async () => {
       agent.clearCallHistory();
       for (const host of [undefined, await chatHost({ withAgents: false }), await chatHost({ legacy: true })]) {
         const { settings } = await mount({ host, config: { kimiDatasource: true, grokXSearch: true } });
@@ -910,14 +922,19 @@ test('registered subscription routes use the same remote catalogs and native OAu
         assert.deepEqual(state.providers.map(p => p.route).sort(), vendors.map(v => v.route).sort());
         assert.equal(state.vendorTools.kimiDatasource.enabled, false);
         assert.equal(state.vendorTools.grokXSearch.enabled, false);
-        if (host) assert.deepEqual(await host.ctx.skills.list(), []);
+        if (host) {
+          assert.deepEqual(await host.ctx.skills.list(), []);
+          for (const name of ['open_kimi_datasource', 'open_grok_search']) {
+            assert.equal(host.ctx.tools.get(name), undefined, name);
+          }
+        }
       }
       assert.deepEqual(calls(), []);
     });
     await t.test('Datasource opt-in status permits metadata GETs but never probes paid tools or model inference', async t => {
       agent.clearCallHistory();
       const host = await chatHost(), caller = host.sessionAgent('kimi');
-      if (!host.supportsConditions) return t.skip('host has no step-time conditional admission; vendor skills stay disabled');
+      if (!host.supportsOnDemand) return t.skip('host has no Agent-scoped tool inclusion; vendor entries stay disabled');
       const { apply } = await import('../index.js');
       await assert.rejects(apply({}, { kimiDatasource: 'true' }), /kimiDatasource must be a boolean/);
       metadata('kimi-coding');
@@ -931,9 +948,11 @@ test('registered subscription routes use the same remote catalogs and native OAu
         headers: { authorization: `Bearer ${accessFor('kimi-coding')}` } }).reply(200, async ({ body }) => {
         requestBody = JSON.parse(await new Response(body).text()); return JSON.stringify('Synthetic source documentation');
       }, { headers: { 'content-type': 'application/json' } });
-      host.modelLoad(caller, await host.ctx.skills.get('kimi-datasource'));
-      assert.deepEqual(inferenceCalls(), [], 'skill loading is not a paid lookup');
-      const result = await (await host.nextTools(caller)).get('kimi_get_data_source_desc').execute({ name: 'world_bank_open_data' }, exec);
+      assert.equal((await host.nextTools(caller)).get('kimi_get_data_source_desc'), undefined);
+      assert.match((await host.ctx.skills.get('kimi-datasource')).content, /open_kimi_datasource/);
+      assert.equal(await callerText(host, caller, 'open_kimi_datasource'), 'open_kimi_datasource: enabled');
+      assert.deepEqual(inferenceCalls(), [], 'activation is not a paid lookup');
+      const result = await (await host.nextTools(caller)).get('kimi_get_data_source_desc').execute({ name: 'world_bank_open_data' }, { ...exec, agent: caller });
       assert.equal(result.text, 'Synthetic source documentation'); assert.equal(enabled.saved.length, 1);
       assert.deepEqual(requestBody, { method: 'get_data_source_desc', params: { name: 'world_bank_open_data' } });
       assert.deepEqual(inferenceCalls(), [['POST', 'https://api.kimi.com', '/coding/v1/tools']]);
@@ -942,7 +961,7 @@ test('registered subscription routes use the same remote catalogs and native OAu
     await t.test('X Search opt-in refreshes OAuth for metadata but sends an X-only request only on explicit execution', async t => {
       agent.clearCallHistory();
       const host = await chatHost(), caller = host.sessionAgent('grok');
-      if (!host.supportsConditions) return t.skip('host has no step-time conditional admission; vendor skills stay disabled');
+      if (!host.supportsOnDemand) return t.skip('host has no Agent-scoped tool inclusion; vendor entries stay disabled');
       const { apply } = await import('../index.js');
       await assert.rejects(apply({}, { grokXSearch: 'true' }), /grokXSearch must be a boolean/);
       agent.get('https://auth.x.ai').intercept({ method: 'POST', path: '/oauth2/token' }).reply(200, {
@@ -963,9 +982,10 @@ test('registered subscription routes use the same remote catalogs and native OAu
           { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Synthetic X result',
             annotations: [{ type: 'url_citation', url: 'https://x.com/xai/status/123' }] }] }] };
       }, { headers: { 'content-type': 'application/json' } });
-      host.slashLoad(caller.session, await host.ctx.skills.get('grok-x-search'));
-      assert.deepEqual(inferenceCalls(), [], 'skill loading is not a paid search');
-      const result = await (await host.nextTools(caller)).get('grok_x_search').execute({ query: 'Synthetic X query', max_turns: 1 }, exec);
+      assert.match((await host.ctx.skills.get('grok-x-search')).content, /open_grok_search/);
+      assert.equal(await callerText(host, caller, 'open_grok_search'), 'open_grok_search: enabled');
+      assert.deepEqual(inferenceCalls(), [], 'activation is not a paid search');
+      const result = await (await host.nextTools(caller)).get('grok_x_search').execute({ query: 'Synthetic X query', max_turns: 1 }, { ...exec, agent: caller });
       assert.equal(result.text, 'Synthetic X result', JSON.stringify(result));
       assert.deepEqual(result.citations, ['https://x.com/xai/status/123']); assert.equal(enabled.saved.length, 1);
       assert.equal(body.tool_choice, 'required');
